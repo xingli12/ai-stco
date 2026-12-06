@@ -1,0 +1,709 @@
+# -*- coding: utf-8 -*-
+"""
+Ansys 2020 R2 Human-AI Co-building Non-Blocking Bridge Server
+Target Runtime : Ansys Workbench 2020 R2 (IronPython 2.7.4 on .NET Framework 4.x)
+Launch Command : "C:\\Program Files\\ANSYS Inc\\v202\\Framework\\bin\\Win64\\RunWB2.exe" -I -R bridge_server.wbjn
+
+Core Design:
+1. Background .NET Thread runs TcpListener (non-blocking to Workbench GUI).
+2. Thread-safe ConcurrentQueue holds incoming JSON RPC requests + ManualResetEvent completion handles.
+3. System.Windows.Forms.Timer ticks every 200ms ON THE MAIN UI THREAD, popping requests and
+   safely executing Workbench / Engineering Data / SpaceClaim / Mechanical APIs without thread-affinity crashes.
+4. Uses .NET System.Web.Script.Serialization.JavaScriptSerializer as fallback when IronPython 'json' stdlib is absent.
+"""
+
+import sys
+import os
+import traceback
+import clr
+
+clr.AddReference("System")
+clr.AddReference("System.Drawing")
+clr.AddReference("System.Windows.Forms")
+clr.AddReference("System.Web.Extensions")
+
+import System
+from System.IO import Path, File, StreamReader, StreamWriter
+from System.Net import IPAddress
+from System.Net.Sockets import TcpListener
+from System.Text import Encoding
+from System.Threading import Thread, ThreadStart, ManualResetEvent
+from System.Collections.Concurrent import ConcurrentQueue
+from System.Web.Script.Serialization import JavaScriptSerializer
+import System.Windows.Forms as WinForms
+import System.Drawing as Drawing
+
+# ==============================================================================
+# 1. Cross-Environment JSON Utility (Works without CPython/IronPython Lib/json)
+# ==============================================================================
+try:
+    import json as _py_json
+except ImportError:
+    _py_json = None
+
+_dotnet_json = JavaScriptSerializer()
+_dotnet_json.MaxJsonLength = 67108864  # 64 MB
+
+
+def _to_pure_python(obj):
+    """Recursively convert .NET Dictionary / ArrayList into IronPython dict / list."""
+    if obj is None:
+        return None
+    if isinstance(obj, (bool, int, long, float, str, unicode)):
+        return obj
+    if hasattr(obj, "Keys") and hasattr(obj, "__getitem__"):
+        result = {}
+        for k in obj.Keys:
+            result[unicode(k)] = _to_pure_python(obj[k])
+        return result
+    if hasattr(obj, "__iter__"):
+        return [_to_pure_python(item) for item in obj]
+    return obj
+
+
+def json_loads(raw_text):
+    if _py_json is not None:
+        return _py_json.loads(raw_text)
+    return _to_pure_python(_dotnet_json.DeserializeObject(raw_text))
+
+
+def json_dumps(data_obj):
+    if _py_json is not None:
+        return _py_json.dumps(data_obj, ensure_ascii=False)
+    return _dotnet_json.Serialize(data_obj)
+
+
+# ==============================================================================
+# 2. Global Bridge State (Kept in globals() to prevent .NET GC collection)
+# ==============================================================================
+BRIDGE_HOST = os.environ.get("ANSYS_BRIDGE_HOST", "0.0.0.0")
+BRIDGE_PORT = int(os.environ.get("ANSYS_BRIDGE_PORT", "18080"))
+IPC_TEMP_DIR = Path.Combine(Path.GetTempPath(), "ansys_2020r2_ai_bridge")
+if not os.path.exists(IPC_TEMP_DIR):
+    os.makedirs(IPC_TEMP_DIR)
+
+_REQUEST_QUEUE = ConcurrentQueue[object]()
+_SERVER_RUNNING = True
+_TCP_LISTENER = None
+_UI_TIMER = None
+_HUD_FORM = None
+_WB_GLOBALS = globals()
+
+
+class BridgeRequestItem(object):
+    def __init__(self, payload):
+        self.payload = payload
+        self.done_event = ManualResetEvent(False)
+        self.response = None
+
+
+# ==============================================================================
+# 3. Helper Utilities for Workbench / SpaceClaim / Mechanical
+# ==============================================================================
+def _get_target_system(sys_name=None):
+    systems = list(GetAllSystems())
+    if not systems:
+        raise RuntimeError("No analysis system exists in current Workbench project.")
+    if sys_name:
+        return GetSystem(Name=str(sys_name))
+    return systems[0]
+
+
+def _write_utf8_file(file_path, content):
+    File.WriteAllText(file_path, content, Encoding.UTF8)
+
+
+def _read_utf8_file(file_path):
+    if not File.Exists(file_path):
+        return None
+    return File.ReadAllText(file_path, Encoding.UTF8)
+
+
+def _escape_py_path(p):
+    return p.replace("\\", "\\\\")
+
+
+# ==============================================================================
+# 4. Atomic Tool Handlers (Executed Strictly on Workbench Main UI Thread)
+# ==============================================================================
+def tool_ping(params):
+    systems = list(GetAllSystems())
+    return {
+        "pong": True,
+        "engine": "Ansys Workbench 2020 R2 IronPython Bridge",
+        "python_version": sys.version,
+        "ipc_dir": IPC_TEMP_DIR,
+        "system_count": len(systems),
+    }
+
+
+def tool_inspect_project(params):
+    """Read-before-Write probe: inspect all systems, cell states, and materials."""
+    systems_info = []
+    for sys_obj in GetAllSystems():
+        cells_info = []
+        for comp_name in ["Engineering Data", "Geometry", "Model", "Setup", "Solution", "Results"]:
+            try:
+                comp = sys_obj.GetComponent(Name=comp_name)
+                cells_info.append({
+                    "name": comp_name,
+                    "state": str(comp.State),
+                })
+            except Exception:
+                pass
+
+        materials = []
+        try:
+            eng_data = sys_obj.GetContainer(ComponentName="Engineering Data")
+            for mat in eng_data.GetMaterials():
+                materials.append(unicode(mat.Name))
+        except Exception:
+            pass
+
+        systems_info.append({
+            "name": unicode(sys_obj.Name),
+            "display_text": unicode(sys_obj.DisplayText),
+            "cells": cells_info,
+            "materials": materials,
+        })
+
+    return {
+        "systems": systems_info,
+    }
+
+
+def tool_create_static_structural(params):
+    """Create a Static Structural system and configure Named Selection import rules."""
+    display_name = params.get("display_name", "AI_Human_Structural")
+    template = GetTemplate(TemplateName="Static Structural", Solver="ANSYS")
+    system = template.CreateSystem()
+    system.DisplayText = str(display_name)
+
+    # Ensure SpaceClaim Named Selections (Groups) transfer cleanly without prefix filtering issues
+    geo_container = system.GetContainer(ComponentName="Geometry")
+    geo_props = geo_container.GetGeometryProperties()
+    geo_props.GeometryImportNamedSelections = True
+    geo_props.GeometryImportNamedSelectionsFilter = ""
+
+    return {
+        "system_name": unicode(system.Name),
+        "display_text": unicode(system.DisplayText),
+        "message": "Created Static Structural system and enabled Named Selection import.",
+    }
+
+
+def tool_list_materials(params):
+    """List all materials in Engineering Data (captures manual GUI edits immediately)."""
+    system = _get_target_system(params.get("system_name"))
+    eng_data = system.GetContainer(ComponentName="Engineering Data")
+    mat_list = []
+    for mat in eng_data.GetMaterials():
+        mat_info = {"name": unicode(mat.Name)}
+        try:
+            mat_info["description"] = unicode(mat.Description) if mat.Description else ""
+        except Exception:
+            mat_info["description"] = ""
+        mat_list.append(mat_info)
+
+    model_state = "Unknown"
+    try:
+        model_state = str(system.GetComponent(Name="Model").State)
+    except Exception:
+        pass
+
+    return {
+        "system_name": unicode(system.Name),
+        "materials": mat_list,
+        "model_cell_state": model_state,
+    }
+
+
+def tool_create_isotropic_material(params):
+    """Programmatically create an isotropic linear elastic material in Engineering Data."""
+    system = _get_target_system(params.get("system_name"))
+    mat_name = str(params.get("material_name", "AI_Aluminum_6061"))
+    density = float(params.get("density_kg_m3", 2700.0))
+    youngs_pa = float(params.get("youngs_modulus_pa", 6.89e10))
+    poisson = float(params.get("poissons_ratio", 0.33))
+
+    eng_data = system.GetContainer(ComponentName="Engineering Data")
+    mat = eng_data.CreateMaterial(Name=mat_name)
+
+    dens_prop = mat.CreateProperty(Name="Density")
+    dens_prop.SetData(Variables=["Density"], Values=[[str(density) + " [kg m^-3]"]])
+
+    elas_prop = mat.CreateProperty(Name="Elasticity", Behavior="Isotropic")
+    elas_prop.SetData(Variables=["Young's Modulus"], Values=[[str(youngs_pa) + " [Pa]"]])
+    elas_prop.SetData(Variables=["Poisson's Ratio"], Values=[[str(poisson)]])
+
+    return {
+        "system_name": unicode(system.Name),
+        "created_material": unicode(mat.Name),
+        "density_kg_m3": density,
+        "youngs_modulus_pa": youngs_pa,
+        "poissons_ratio": poisson,
+    }
+
+
+def tool_build_demo_beam_in_spaceclaim(params):
+    """
+    Open SpaceClaim interactively (GUI visible) and generate a 3D cantilever beam
+    with NS_FixedFace (X=0) and NS_LoadFace (X=Length) Named Selections.
+    """
+    system = _get_target_system(params.get("system_name"))
+    length_mm = float(params.get("length_mm", 100.0))
+    width_mm = float(params.get("width_mm", 20.0))
+    height_mm = float(params.get("height_mm", 10.0))
+
+    geo_container = system.GetContainer(ComponentName="Geometry")
+    geo_container.Edit(IsSpaceClaimGeometry=True, Interactive=True)
+
+    result_file = Path.Combine(IPC_TEMP_DIR, "sc_beam_result.json")
+    if File.Exists(result_file):
+        File.Delete(result_file)
+
+    sc_script_path = Path.Combine(IPC_TEMP_DIR, "sc_build_beam_runtime.py")
+    sc_code = """# Python Script, API Version = V20
+import clr
+clr.AddReference("System.Web.Extensions")
+from System.Web.Script.Serialization import JavaScriptSerializer
+from System.IO import File
+from System.Text import Encoding
+
+ClearAll()
+
+L = {L}
+W = {W}
+H = {H}
+
+p1 = Point.Create(MM(0.0), MM(0.0), MM(0.0))
+p2 = Point.Create(MM(L), MM(W), MM(H))
+BlockBody.Create(p1, p2)
+
+body = GetRootPart().Bodies[0]
+body.SetName("Cantilever_Beam")
+
+fixed_faces = []
+load_faces = []
+tol = 0.0001  # meters (0.1 mm)
+
+for face in body.Faces:
+    bbox = face.Shape.GetBoundingBox(Matrix.Identity)
+    min_x = bbox.MinCorner.X
+    max_x = bbox.MaxCorner.X
+    if abs(min_x - 0.0) < tol and abs(max_x - 0.0) < tol:
+        fixed_faces.append(face)
+    elif abs(min_x - (L / 1000.0)) < tol and abs(max_x - (L / 1000.0)) < tol:
+        load_faces.append(face)
+
+if fixed_faces:
+    res1 = NamedSelection.Create(FaceSelection.Create(fixed_faces[0]), Selection.Empty())
+    res1.CreatedNamedSelection.SetName("NS_FixedFace")
+
+if load_faces:
+    res2 = NamedSelection.Create(FaceSelection.Create(load_faces[0]), Selection.Empty())
+    res2.CreatedNamedSelection.SetName("NS_LoadFace")
+
+groups = [g.GetName() for g in GetRootPart().Groups]
+payload = {{
+    "body_name": body.GetName(),
+    "dimensions_mm": [L, W, H],
+    "named_selections": groups
+}}
+js = JavaScriptSerializer().Serialize(payload)
+File.WriteAllText("{OUT}", js, Encoding.UTF8)
+""".format(L=length_mm, W=width_mm, H=height_mm, OUT=_escape_py_path(result_file))
+
+    _write_utf8_file(sc_script_path, sc_code)
+    geo_container.RunScript(ScriptFile=sc_script_path)
+
+    raw_res = _read_utf8_file(result_file)
+    parsed = json_loads(raw_res) if raw_res else {"warning": "SpaceClaim executed script without output file."}
+    return {
+        "system_name": unicode(system.Name),
+        "spaceclaim_gui": "Open (Interactive=True)",
+        "geometry_result": parsed,
+    }
+
+
+def tool_sync_and_open_mechanical(params):
+    """
+    Refresh Model component (syncing user edits in Engineering Data & SpaceClaim)
+    and open Mechanical GUI interactively.
+    """
+    system = _get_target_system(params.get("system_name"))
+    model_comp = system.GetComponent(Name="Model")
+    prev_state = str(model_comp.State)
+
+    # Refresh pulls upstream Engineering Data & SpaceClaim changes into Mechanical
+    model_comp.Refresh()
+
+    model_container = system.GetContainer(ComponentName="Model")
+    model_container.Edit(Interactive=True)
+
+    return {
+        "system_name": unicode(system.Name),
+        "previous_model_state": prev_state,
+        "current_model_state": str(model_comp.State),
+        "mechanical_gui": "Open (Interactive=True)",
+    }
+
+
+def tool_inspect_mechanical(params):
+    """Query live Mechanical tree: bodies, assigned materials, and Named Selections."""
+    system = _get_target_system(params.get("system_name"))
+    model_container = system.GetContainer(ComponentName="Model")
+
+    result_file = Path.Combine(IPC_TEMP_DIR, "mech_inspect_result.json")
+    if File.Exists(result_file):
+        File.Delete(result_file)
+
+    mech_code = """
+import clr
+clr.AddReference("System.Web.Extensions")
+from System.Web.Script.Serialization import JavaScriptSerializer
+from System.IO import File
+from System.Text import Encoding
+
+bodies_info = []
+for part in Model.Geometry.Children:
+    for body in part.Children:
+        if hasattr(body, "Material"):
+            bodies_info.append({
+                "name": str(body.Name),
+                "material": str(body.Material),
+                "suppressed": bool(body.Suppressed)
+            })
+
+ns_list = []
+if Model.NamedSelections is not None:
+    for ns in Model.NamedSelections.Children:
+        ns_list.append(str(ns.Name))
+
+payload = {
+    "bodies": bodies_info,
+    "named_selections": ns_list,
+    "analysis_count": len(Model.Analyses)
+}
+File.WriteAllText(r"%s", JavaScriptSerializer().Serialize(payload), Encoding.UTF8)
+""" % _escape_py_path(result_file)
+
+    model_container.SendCommand(Language="Python", Command=mech_code)
+    raw = _read_utf8_file(result_file)
+    if not raw:
+        raise RuntimeError("Mechanical did not write inspection output. Make sure Mechanical is open.")
+    return json_loads(raw)
+
+
+def tool_setup_and_solve_beam(params):
+    """
+    Assign material (e.g., user-modified material from Engineering Data), generate mesh,
+    apply boundary conditions on NS_FixedFace / NS_LoadFace, solve, and return max results.
+    """
+    system = _get_target_system(params.get("system_name"))
+    material_name = str(params.get("material_name", "Structural Steel"))
+    mesh_size_mm = float(params.get("mesh_size_mm", 5.0))
+    force_z_n = float(params.get("force_z_newton", -1000.0))
+    fixed_ns = str(params.get("fixed_ns_name", "NS_FixedFace"))
+    load_ns = str(params.get("load_ns_name", "NS_LoadFace"))
+
+    # If Engineering Data was modified while Mechanical was already open, refresh upstream first
+    model_comp = system.GetComponent(Name="Model")
+    if "Refresh" in str(model_comp.State) or "Update" in str(model_comp.State) or params.get("force_refresh", True):
+        try:
+            model_comp.Refresh()
+        except Exception:
+            pass
+
+    model_container = system.GetContainer(ComponentName="Model")
+    model_container.Edit(Interactive=True)
+
+    result_file = Path.Combine(IPC_TEMP_DIR, "mech_solve_result.json")
+    if File.Exists(result_file):
+        File.Delete(result_file)
+
+    mech_code = """
+import clr
+clr.AddReference("System.Web.Extensions")
+from System.Web.Script.Serialization import JavaScriptSerializer
+from System.IO import File
+from System.Text import Encoding
+
+target_mat = "{MAT}"
+assigned_bodies = []
+for part in Model.Geometry.Children:
+    for body in part.Children:
+        if hasattr(body, "Material") and not body.Suppressed:
+            body.Material = target_mat
+            assigned_bodies.append(str(body.Name))
+
+# Configure Mesh
+Model.Mesh.ElementSize = Quantity("{MESH} [mm]")
+Model.Mesh.GenerateMesh()
+
+# Configure Static Structural Analysis
+analysis = Model.Analyses[0]
+
+# Remove previous AI-created BCs/results to make re-runs idempotent
+for child in list(analysis.Children):
+    if str(child.Name).startswith("AI_"):
+        child.Delete()
+for child in list(analysis.Solution.Children):
+    if str(child.Name).startswith("AI_"):
+        child.Delete()
+
+fixed_objs = ExtAPI.DataModel.GetObjectsByName("{FIXED_NS}")
+if not fixed_objs:
+    raise RuntimeError("Named Selection '{FIXED_NS}' not found in Mechanical.")
+fixed_sup = analysis.AddFixedSupport()
+fixed_sup.Name = "AI_FixedSupport"
+fixed_sup.Location = fixed_objs[0]
+
+load_objs = ExtAPI.DataModel.GetObjectsByName("{LOAD_NS}")
+if not load_objs:
+    raise RuntimeError("Named Selection '{LOAD_NS}' not found in Mechanical.")
+force_load = analysis.AddForce()
+force_load.Name = "AI_TipForce"
+force_load.Location = load_objs[0]
+force_load.DefineBy = LoadDefineBy.Components
+force_load.ZComponent.Output.DiscreteValues = [Quantity("{FZ} [N]")]
+
+# Add Result Probes
+total_def = analysis.Solution.AddTotalDeformation()
+total_def.Name = "AI_TotalDeformation"
+
+eqv_stress = analysis.Solution.AddEquivalentStress()
+eqv_stress.Name = "AI_EquivalentStress"
+
+# Solve
+analysis.Solve(True)
+
+# Activate stress contour in GUI for immediate user visual review
+eqv_stress.Activate()
+
+payload = {{
+    "assigned_material": target_mat,
+    "assigned_bodies": assigned_bodies,
+    "mesh_nodes": int(Model.Mesh.Nodes),
+    "mesh_elements": int(Model.Mesh.Elements),
+    "max_total_deformation": str(total_def.Maximum),
+    "max_equivalent_stress": str(eqv_stress.Maximum),
+    "min_equivalent_stress": str(eqv_stress.Minimum)
+}}
+File.WriteAllText(r"{OUT}", JavaScriptSerializer().Serialize(payload), Encoding.UTF8)
+""".format(
+        MAT=material_name.replace('"', '\\"'),
+        MESH=mesh_size_mm,
+        FIXED_NS=fixed_ns,
+        LOAD_NS=load_ns,
+        FZ=force_z_n,
+        OUT=_escape_py_path(result_file),
+    )
+
+    model_container.SendCommand(Language="Python", Command=mech_code)
+    raw = _read_utf8_file(result_file)
+    if not raw:
+        raise RuntimeError("Mechanical solve script did not produce result JSON. Check Mechanical Messages pane.")
+    return json_loads(raw)
+
+
+def tool_exec_custom_script(params):
+    """
+    Escape hatch for advanced AI commands: execute custom code in Workbench,
+    SpaceClaim, or Mechanical on the UI thread.
+    """
+    target = params.get("target", "workbench").lower()
+    code = params.get("code", "")
+    if not code:
+        raise ValueError("Parameter 'code' cannot be empty.")
+
+    if target == "workbench":
+        local_ns = {}
+        exec(code, _WB_GLOBALS, local_ns)
+        return {"executed_in": "workbench", "result": str(local_ns.get("RESULT", "OK"))}
+    elif target == "spaceclaim":
+        system = _get_target_system(params.get("system_name"))
+        geo = system.GetContainer(ComponentName="Geometry")
+        temp_sc = Path.Combine(IPC_TEMP_DIR, "custom_sc_cmd.py")
+        _write_utf8_file(temp_sc, code)
+        geo.RunScript(ScriptFile=temp_sc)
+        return {"executed_in": "spaceclaim", "script_file": temp_sc}
+    elif target == "mechanical":
+        system = _get_target_system(params.get("system_name"))
+        model = system.GetContainer(ComponentName="Model")
+        model.SendCommand(Language="Python", Command=code)
+        return {"executed_in": "mechanical", "status": "sent"}
+    else:
+        raise ValueError("Unsupported target: " + str(target))
+
+
+ACTION_HANDLERS = {
+    "ping": tool_ping,
+    "inspect_project": tool_inspect_project,
+    "create_static_structural": tool_create_static_structural,
+    "list_materials": tool_list_materials,
+    "create_isotropic_material": tool_create_isotropic_material,
+    "build_demo_beam_in_spaceclaim": tool_build_demo_beam_in_spaceclaim,
+    "sync_and_open_mechanical": tool_sync_and_open_mechanical,
+    "inspect_mechanical": tool_inspect_mechanical,
+    "setup_and_solve_beam": tool_setup_and_solve_beam,
+    "exec_custom_script": tool_exec_custom_script,
+}
+
+
+# ==============================================================================
+# 5. UI Thread Dispatcher & Floating Status HUD
+# ==============================================================================
+def _set_hud_status(text, bg_rgb):
+    global _HUD_FORM
+    if _HUD_FORM is not None and not _HUD_FORM.IsDisposed:
+        _HUD_FORM.StatusLabel.Text = text
+        _HUD_FORM.BackColor = Drawing.Color.FromArgb(*bg_rgb)
+        _HUD_FORM.Refresh()
+
+
+def _on_ui_timer_tick(sender, event_args):
+    """Runs strictly on Workbench's main WinForms UI thread every 200ms."""
+    deq_ok, item = _REQUEST_QUEUE.TryDequeue()
+    if not deq_ok or item is None:
+        return
+
+    action = item.payload.get("action", "")
+    params = item.payload.get("params") or {}
+    req_id = item.payload.get("id", "1")
+
+    _set_hud_status(u"AI 执行中: {0} ... (请勿点击模型树)".format(action), (255, 244, 206))
+    try:
+        handler = ACTION_HANDLERS.get(action)
+        if handler is None:
+            raise ValueError("Unknown action: " + str(action))
+        data = handler(params)
+        item.response = {
+            "id": req_id,
+            "ok": True,
+            "action": action,
+            "data": data,
+        }
+    except Exception as ex:
+        item.response = {
+            "id": req_id,
+            "ok": False,
+            "action": action,
+            "error": unicode(str(ex)),
+            "traceback": unicode(traceback.format_exc()),
+        }
+    finally:
+        _set_hud_status(
+            u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT),
+            (226, 245, 233),
+        )
+        item.done_event.Set()
+
+
+# ==============================================================================
+# 6. Background TCP Socket Listener Thread (Does NOT touch Ansys APIs)
+# ==============================================================================
+def _tcp_listener_worker():
+    global _TCP_LISTENER, _SERVER_RUNNING
+    ip_addr = IPAddress.Any if BRIDGE_HOST == "0.0.0.0" else IPAddress.Parse(BRIDGE_HOST)
+    _TCP_LISTENER = TcpListener(ip_addr, BRIDGE_PORT)
+    _TCP_LISTENER.Start()
+
+    while _SERVER_RUNNING:
+        client = None
+        try:
+            client = _TCP_LISTENER.AcceptTcpClient()
+            stream = client.GetStream()
+            reader = StreamReader(stream, Encoding.UTF8)
+            writer = StreamWriter(stream, Encoding.UTF8)
+            writer.AutoFlush = True
+
+            while client.Connected and _SERVER_RUNNING:
+                line = reader.ReadLine()
+                if line is None:
+                    break
+                line = line.Trim()
+                if not line:
+                    continue
+
+                try:
+                    payload = json_loads(line)
+                except Exception as parse_err:
+                    err_resp = json_dumps({"ok": False, "error": "Invalid JSON: " + str(parse_err)})
+                    writer.WriteLine(err_resp)
+                    continue
+
+                req_item = BridgeRequestItem(payload)
+                _REQUEST_QUEUE.Enqueue(req_item)
+
+                # Wait on background thread (up to 10 minutes for heavy mesh/solve)
+                completed = req_item.done_event.WaitOne(600000)
+                if not completed:
+                    resp = {"id": payload.get("id"), "ok": False, "error": "UI thread execution timed out (600s)."}
+                else:
+                    resp = req_item.response
+
+                writer.WriteLine(json_dumps(resp))
+        except Exception:
+            pass
+        finally:
+            if client is not None:
+                try:
+                    client.Close()
+                except Exception:
+                    pass
+
+
+class CopilotHudForm(WinForms.Form):
+    """Lightweight non-modal HUD indicating Human vs AI turn state."""
+    def __init__(self):
+        WinForms.Form.__init__(self)
+        self.Text = u"Ansys 2020 R2 人机共建桥 (AI Co-Pilot Bridge)"
+        self.Width = 390
+        self.Height = 92
+        self.FormBorderStyle = WinForms.FormBorderStyle.FixedToolWindow
+        self.TopMost = True
+        self.StartPosition = WinForms.FormStartPosition.Manual
+        screen = WinForms.Screen.PrimaryScreen.WorkingArea
+        self.Location = Drawing.Point(max(20, screen.Width - 410), 25)
+        self.BackColor = Drawing.Color.FromArgb(226, 245, 233)
+
+        lbl = WinForms.Label()
+        lbl.Dock = WinForms.DockStyle.Fill
+        lbl.Padding = WinForms.Padding(10, 8, 10, 8)
+        lbl.Font = Drawing.Font("Microsoft YaHei UI", 9.0)
+        lbl.Text = u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT)
+        self.Controls.Add(lbl)
+        self.StatusLabel = lbl
+
+        self.FormClosing += self._on_closing
+
+    def _on_closing(self, sender, args):
+        # Hide instead of disposing when user clicks 'X', keeping the UI timer alive
+        if args.CloseReason == WinForms.CloseReason.UserClosing:
+            args.Cancel = True
+            self.WindowState = WinForms.FormWindowState.Minimized
+
+
+def start_bridge():
+    global _UI_TIMER, _HUD_FORM
+    _HUD_FORM = CopilotHudForm()
+    _HUD_FORM.Show()
+
+    _UI_TIMER = WinForms.Timer()
+    _UI_TIMER.Interval = 200  # 200ms UI-thread poll: <0.1ms overhead when idle
+    _UI_TIMER.Tick += _on_ui_timer_tick
+    _UI_TIMER.Start()
+
+    bg_thread = Thread(ThreadStart(_tcp_listener_worker))
+    bg_thread.IsBackground = True
+    bg_thread.Name = "Ansys2020R2_AIBridge_TCP"
+    bg_thread.Start()
+
+    print("==============================================================")
+    print("[AI Bridge] Ansys 2020 R2 Human-AI Bridge is LIVE on {0}:{1}".format(BRIDGE_HOST, BRIDGE_PORT))
+    print("[AI Bridge] GUI is completely unlocked. Waiting for AI or User actions...")
+    print("==============================================================")
+
+
+start_bridge()
