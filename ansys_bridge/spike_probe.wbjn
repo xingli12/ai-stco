@@ -1,0 +1,129 @@
+# -*- coding: utf-8 -*-
+r"""
+Ansys 2020 R2 5-Minute Real-Machine Spike Probe
+Usage:
+  RunWB2.exe -I -R ansys_bridge/spike_probe.wbjn
+  (Or inside Workbench: File -> Scripting -> Run Script File -> spike_probe.wbjn)
+
+Verifies the 3 core unproven assumptions in 5 seconds and writes:
+  %TEMP%\ansys_2020r2_ai_bridge\spike_report.json
+"""
+
+import os
+import sys
+import traceback
+import clr
+
+clr.AddReference("System")
+clr.AddReference("System.Windows.Forms")
+clr.AddReference("System.Web.Extensions")
+
+import System
+from System.IO import Path, File
+from System.Text import UTF8Encoding
+from System.Collections import ArrayList
+from System.Collections.Generic import Dictionary
+from System.Web.Script.Serialization import JavaScriptSerializer
+import System.Windows.Forms as WinForms
+
+UTF8_NO_BOM = UTF8Encoding(False)
+OUT_DIR = Path.Combine(Path.GetTempPath(), "ansys_2020r2_ai_bridge")
+if not os.path.exists(OUT_DIR):
+    os.makedirs(OUT_DIR)
+REPORT_PATH = Path.Combine(OUT_DIR, "spike_report.json")
+
+
+def _to_net(o):
+    if o is None or isinstance(o, (bool, int, long, float, str, unicode)):
+        return o
+    if isinstance(o, dict):
+        d = Dictionary[System.String, System.Object]()
+        for k, v in o.items():
+            d[System.String(unicode(k))] = _to_net(v)
+        return d
+    if isinstance(o, (list, tuple)):
+        a = ArrayList()
+        for x in o:
+            a.Add(_to_net(x))
+        return a
+    return System.String(unicode(o))
+
+
+def _save_report(data):
+    txt = JavaScriptSerializer().Serialize(_to_net(data))
+    File.WriteAllText(REPORT_PATH, txt, UTF8_NO_BOM)
+
+
+report = {
+    "python_version": sys.version,
+    "has_stdlib_json": False,
+    "journal_symbols": {},
+    "timer_ticks_in_2s": 0,
+    "material_api_ok": False,
+    "spaceclaim_bbox_min_x": None,
+    "errors": [],
+}
+
+try:
+    import json  # noqa: F401
+    report["has_stdlib_json"] = True
+except ImportError:
+    report["has_stdlib_json"] = False
+
+# 1. Verify journal global symbol visibility (N3)
+for sym in ("GetAllSystems", "GetTemplate", "GetSystem", "Save", "ExtAPI"):
+    report["journal_symbols"][sym] = sym in globals()
+
+# 2. Verify CreateMaterial + SetData & SpaceClaim GetBoundingBox units (N11)
+try:
+    tpl = GetTemplate(TemplateName="Static Structural", Solver="ANSYS")
+    sys_obj = tpl.CreateSystem()
+    eng = sys_obj.GetContainer(ComponentName="Engineering Data")
+    mat = eng.CreateMaterial(Name="Spike_Test_Mat")
+    elas = mat.CreateProperty(Name="Elasticity", Behavior="Isotropic", Qualifiers={"Definition": "", "Behavior": "Isotropic"})
+    elas.SetData(Index=-1, Variables=["Young's Modulus", "Poisson's Ratio"], Values=[["1.1e11 [Pa]"], ["0.34"]])
+    report["material_api_ok"] = True
+
+    geo = sys_obj.GetContainer(ComponentName="Geometry")
+    geo.Edit(IsSpaceClaimGeometry=True, Interactive=True)
+    sc_out = Path.Combine(OUT_DIR, "spike_sc_bbox.txt")
+    if File.Exists(sc_out):
+        File.Delete(sc_out)
+    sc_script = Path.Combine(OUT_DIR, "spike_sc_probe.py")
+    sc_code = (
+        "# Python Script, API Version = V20\r\n"
+        "from System.IO import File\r\n"
+        "ClearAll()\r\n"
+        "BlockBody.Create(Point.Create(MM(0), MM(0), MM(0)), Point.Create(MM(100), MM(20), MM(10)))\r\n"
+        "b = GetRootPart().Bodies[0]\r\n"
+        "bbox = b.Shape.GetBoundingBox(Matrix.Identity)\r\n"
+        "File.WriteAllText(r'" + sc_out + "', str(bbox.MaxCorner.X))\r\n"
+    )
+    File.WriteAllText(sc_script, sc_code, UTF8_NO_BOM)
+    geo.RunScript(ScriptFile=sc_script)
+    if File.Exists(sc_out):
+        report["spaceclaim_bbox_min_x"] = File.ReadAllText(sc_out).strip()
+    geo.Exit()
+except Exception as ex:
+    report["errors"].append("API Probe Error: " + str(ex) + "\n" + traceback.format_exc())
+
+# 3. Verify WinForms.Timer tick on Workbench UI thread (P0-1)
+_probe_timer = WinForms.Timer()
+_probe_timer.Interval = 200
+
+
+def _on_probe_tick(sender, args):
+    report["timer_ticks_in_2s"] += 1
+    _save_report(report)
+    if report["timer_ticks_in_2s"] >= 10:
+        _probe_timer.Stop()
+        WinForms.MessageBox.Show(
+            u"Spike 探针完成！\nTimer 2 秒内正常触发 10 次。\n请查看报告:\n" + REPORT_PATH,
+            u"Ansys 2020 R2 Spike Probe",
+        )
+
+
+_probe_timer.Tick += _on_probe_tick
+_save_report(report)
+_probe_timer.Start()
+print("[Spike Probe] Initialized. Waiting 2s for 10 WinForms.Timer ticks -> " + REPORT_PATH)

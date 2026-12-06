@@ -1,0 +1,26 @@
+<extension version="1" minorversion="0" name="AICopilotBridge">
+  <guid shortid="AICopilotBridge">8F4B9A21-6C1E-4D73-9B2A-51E80C3D7A20</guid>
+  <author>AI-STCO Team</author>
+  <description>Non-blocking Human-AI Co-building TCP Bridge for Ansys Workbench 2020 R2</description>
+
+  <script src="main.py" />
+
+  <interface context="Project">
+    <callbacks>
+      <oninit>on_project_init</oninit>
+    </callbacks>
+
+    <toolbar name="AICopilotToolbar" caption="AI Copilot Bridge">
+      <entry name="StartAIBridgeBtn" caption="Start AI Bridge">
+        <callbacks>
+          <onclick>on_start_bridge</onclick>
+        </callbacks>
+      </entry>
+      <entry name="StopAIBridgeBtn" caption="Stop AI Bridge">
+        <callbacks>
+          <onclick>on_stop_bridge</onclick>
+        </callbacks>
+      </entry>
+    </toolbar>
+  </interface>
+</extension>

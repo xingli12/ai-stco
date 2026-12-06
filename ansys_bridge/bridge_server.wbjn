@@ -1,19 +1,25 @@
 # -*- coding: utf-8 -*-
 """
-Ansys 2020 R2 Human-AI Co-building Non-Blocking Bridge Server
+Ansys 2020 R2 Human-AI Co-building Non-Blocking Bridge Server (Hardened v2)
 Target Runtime : Ansys Workbench 2020 R2 (IronPython 2.7.4 on .NET Framework 4.x)
-Launch Command : "C:\\Program Files\\ANSYS Inc\\v202\\Framework\\bin\\Win64\\RunWB2.exe" -I -R bridge_server.wbjn
+Launch Modes   :
+  Mode A (ACT Extension - Recommended): Auto-loaded via act_extension/AICopilotBridge.xml
+  Mode B (CLI Journal)                : RunWB2.exe -I -R bridge_server.wbjn
 
-Core Design:
-1. Background .NET Thread runs TcpListener (non-blocking to Workbench GUI).
-2. Thread-safe ConcurrentQueue holds incoming JSON RPC requests + ManualResetEvent completion handles.
-3. System.Windows.Forms.Timer ticks every 200ms ON THE MAIN UI THREAD, popping requests and
-   safely executing Workbench / Engineering Data / SpaceClaim / Mechanical APIs without thread-affinity crashes.
-4. Uses .NET System.Web.Script.Serialization.JavaScriptSerializer as fallback when IronPython 'json' stdlib is absent.
+Hardening Highlights:
+- Strict Editor Lifecycle: Explicit SpaceClaim/Mechanical Exit() before Model.Refresh();
+  zero-restart iterative solve when Mechanical is already open and upstream is clean.
+- Parameterized Subprocess IPC: Zero code-string interpolation; child scripts read/write
+  UTF-8 JSON in %TEMP%/ansys_2020r2_ai_bridge with full Python traceback propagation.
+- Modal Dialog & Manual Hold Lock: Defers AI execution while user has a modal dialog open
+  or clicks the "Pause AI (Human Exclusive)" toggle on the HUD.
+- Observability & Safety: Runtime log + tick heartbeat log, singleton protection,
+  Red/Yellow/Green HUD states, per-request timeout cancellation, localhost-by-default + optional token auth.
 """
 
 import sys
 import os
+import time
 import traceback
 import clr
 
@@ -26,17 +32,21 @@ import System
 from System.IO import Path, File, StreamReader, StreamWriter
 from System.Net import IPAddress
 from System.Net.Sockets import TcpListener
-from System.Text import Encoding, UTF8Encoding
-from System.Threading import Thread, ThreadStart, ManualResetEvent
+from System.Text import UTF8Encoding
+from System.Threading import Thread, ThreadStart, ManualResetEvent, Monitor, Interlocked
+from System.Collections import ArrayList
+from System.Collections.Generic import Dictionary
 from System.Collections.Concurrent import ConcurrentQueue
 from System.Web.Script.Serialization import JavaScriptSerializer
 import System.Windows.Forms as WinForms
 import System.Drawing as Drawing
 
 UTF8_NO_BOM = UTF8Encoding(False)
+TEXT_TYPE = unicode if sys.version_info[0] < 3 else str
+INT_TYPES = (int, long) if sys.version_info[0] < 3 else (int,)
 
 # ==============================================================================
-# 1. Cross-Environment JSON Utility (Works without CPython/IronPython Lib/json)
+# 1. Cross-Environment JSON Utility (.NET Dictionary Safe Conversion)
 # ==============================================================================
 try:
     import json as _py_json
@@ -51,16 +61,35 @@ def _to_pure_python(obj):
     """Recursively convert .NET Dictionary / ArrayList into IronPython dict / list."""
     if obj is None:
         return None
-    if isinstance(obj, (bool, int, long, float, str, unicode)):
+    if isinstance(obj, (bool, float, str, TEXT_TYPE) + INT_TYPES):
         return obj
     if hasattr(obj, "Keys") and hasattr(obj, "__getitem__"):
         result = {}
         for k in obj.Keys:
-            result[unicode(k)] = _to_pure_python(obj[k])
+            result[TEXT_TYPE(k)] = _to_pure_python(obj[k])
         return result
     if hasattr(obj, "__iter__"):
         return [_to_pure_python(item) for item in obj]
-    return obj
+    return TEXT_TYPE(obj)
+
+
+def _to_dotnet_obj(obj):
+    """Convert IronPython dict/list into .NET Dictionary/ArrayList for reliable JavaScriptSerializer output."""
+    if obj is None:
+        return None
+    if isinstance(obj, (bool, float, str, TEXT_TYPE) + INT_TYPES):
+        return obj
+    if isinstance(obj, dict):
+        net_dict = Dictionary[System.String, System.Object]()
+        for k, v in obj.items():
+            net_dict[System.String(TEXT_TYPE(k))] = _to_dotnet_obj(v)
+        return net_dict
+    if isinstance(obj, (list, tuple)):
+        net_list = ArrayList()
+        for item in obj:
+            net_list.Add(_to_dotnet_obj(item))
+        return net_list
+    return System.String(TEXT_TYPE(obj))
 
 
 def json_loads(raw_text):
@@ -72,35 +101,200 @@ def json_loads(raw_text):
 def json_dumps(data_obj):
     if _py_json is not None:
         return _py_json.dumps(data_obj, ensure_ascii=False)
-    return _dotnet_json.Serialize(data_obj)
+    return _dotnet_json.Serialize(_to_dotnet_obj(data_obj))
 
 
 # ==============================================================================
-# 2. Global Bridge State (Kept in globals() to prevent .NET GC collection)
+# 2. Configuration, Logging & Singleton State
 # ==============================================================================
-BRIDGE_HOST = os.environ.get("ANSYS_BRIDGE_HOST", "0.0.0.0")
+BRIDGE_HOST = os.environ.get("ANSYS_BRIDGE_HOST", "127.0.0.1").strip()
 BRIDGE_PORT = int(os.environ.get("ANSYS_BRIDGE_PORT", "18080"))
+BRIDGE_TOKEN = os.environ.get("ANSYS_BRIDGE_TOKEN", "").strip()
+ALLOW_CUSTOM_EXEC = os.environ.get("ANSYS_ALLOW_CUSTOM_EXEC", "0").strip() in ("1", "true", "yes")
+MAX_QUEUE_DEPTH = 32
+
 IPC_TEMP_DIR = Path.Combine(Path.GetTempPath(), "ansys_2020r2_ai_bridge")
 if not os.path.exists(IPC_TEMP_DIR):
     os.makedirs(IPC_TEMP_DIR)
 
+RUNTIME_LOG_FILE = Path.Combine(IPC_TEMP_DIR, "bridge_runtime.log")
+TICK_LOG_FILE = Path.Combine(IPC_TEMP_DIR, "tick.log")
+LOG_LOCK = object()
+
+
+def log_event(level, msg):
+    ts = System.DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff")
+    line = u"[{0}] [{1}] {2}\r\n".format(ts, level, TEXT_TYPE(msg))
+    Monitor.Enter(LOG_LOCK)
+    try:
+        File.AppendAllText(RUNTIME_LOG_FILE, line, UTF8_NO_BOM)
+    except Exception:
+        pass
+    finally:
+        Monitor.Exit(LOG_LOCK)
+
+
 _REQUEST_QUEUE = ConcurrentQueue[object]()
-_SERVER_RUNNING = True
+_QUEUE_LOCK = object()
+_QUEUE_COUNT = 0
+_SERVER_RUNNING = False
+_HUMAN_HOLD_LOCK = False
 _TCP_LISTENER = None
 _UI_TIMER = None
 _HUD_FORM = None
+_TICK_COUNTER = 0
+_EDITOR_SESSION = {
+    "spaceclaim_open": False,
+    "mechanical_open": False,
+}
 _WB_GLOBALS = globals()
 
 
 class BridgeRequestItem(object):
-    def __init__(self, payload):
+    def __init__(self, payload, timeout_ms):
         self.payload = payload
+        self.timeout_ms = timeout_ms
         self.done_event = ManualResetEvent(False)
+        self.state_lock = object()
+        self.cancelled = False
         self.response = None
+
+    def try_mark_cancelled(self):
+        Monitor.Enter(self.state_lock)
+        try:
+            if self.response is not None:
+                return False
+            self.cancelled = True
+            return True
+        finally:
+            Monitor.Exit(self.state_lock)
+
+    def is_cancelled(self):
+        Monitor.Enter(self.state_lock)
+        try:
+            return self.cancelled
+        finally:
+            Monitor.Exit(self.state_lock)
 
 
 # ==============================================================================
-# 3. Helper Utilities for Workbench / SpaceClaim / Mechanical
+# 3. Parameterized Subprocess IPC Runner (Zero String Interpolation)
+# ==============================================================================
+SUBPROCESS_BOOTSTRAP_HEADER = r'''import sys, traceback, clr
+clr.AddReference("System")
+clr.AddReference("System.Web.Extensions")
+import System
+from System.IO import Path, File
+from System.Text import UTF8Encoding
+from System.Collections import ArrayList
+from System.Collections.Generic import Dictionary
+from System.Web.Script.Serialization import JavaScriptSerializer
+
+_UTF8 = UTF8Encoding(False)
+_JS = JavaScriptSerializer()
+_JS.MaxJsonLength = 67108864
+_IPC_DIR = Path.Combine(Path.GetTempPath(), "ansys_2020r2_ai_bridge")
+_REQ_FILE = Path.Combine(_IPC_DIR, "current_sub_req.json")
+_TMP_RESP = Path.Combine(_IPC_DIR, "current_sub_resp.tmp")
+_RESP_FILE = Path.Combine(_IPC_DIR, "current_sub_resp.json")
+
+def _to_net(o):
+    if o is None or isinstance(o, (bool, int, long, float, str, unicode)):
+        return o
+    if isinstance(o, dict):
+        d = Dictionary[System.String, System.Object]()
+        for k, v in o.items():
+            d[System.String(unicode(k))] = _to_net(v)
+        return d
+    if isinstance(o, (list, tuple)):
+        a = ArrayList()
+        for x in o:
+            a.Add(_to_net(x))
+        return a
+    return System.String(unicode(o))
+
+def _read_params():
+    raw = File.ReadAllText(_REQ_FILE, _UTF8).lstrip(u"\ufeff")
+    obj = _JS.DeserializeObject(raw)
+    res = {}
+    if obj is not None:
+        for k in obj.Keys:
+            res[unicode(k)] = obj[k]
+    return res
+
+def _write_resp(payload):
+    txt = _JS.Serialize(_to_net(payload))
+    if File.Exists(_TMP_RESP):
+        File.Delete(_TMP_RESP)
+    File.WriteAllText(_TMP_RESP, txt, _UTF8)
+    if File.Exists(_RESP_FILE):
+        File.Delete(_RESP_FILE)
+    File.Move(_TMP_RESP, _RESP_FILE)
+'''
+
+
+def _run_child_ipc_script(exec_callable, worker_code_body, input_params, poll_timeout_sec=30.0):
+    """
+    Safely pass `input_params` + unique `sub_id` nonce via JSON file to SpaceClaim or Mechanical,
+    execute `worker_code_body` inside top-level try/except, and verify `sub_id` on response.
+    """
+    req_file = Path.Combine(IPC_TEMP_DIR, "current_sub_req.json")
+    resp_file = Path.Combine(IPC_TEMP_DIR, "current_sub_resp.json")
+    tmp_resp = Path.Combine(IPC_TEMP_DIR, "current_sub_resp.tmp")
+    sub_id = System.Guid.NewGuid().ToString("N")
+
+    for f in (resp_file, tmp_resp):
+        if File.Exists(f):
+            File.Delete(f)
+
+    req_payload = dict(input_params or {})
+    req_payload["__sub_id"] = sub_id
+    File.WriteAllText(req_file, json_dumps(req_payload), UTF8_NO_BOM)
+
+    indented_body = "\n".join("    " + line for line in worker_code_body.splitlines())
+    wrapped_script = (
+        SUBPROCESS_BOOTSTRAP_HEADER
+        + "\nPARAMS = _read_params()\n"
+        + "_SUB_ID = PARAMS.get('__sub_id', '')\n"
+        + "try:\n"
+        + indented_body
+        + "\n    _write_resp({'sub_id': _SUB_ID, 'ok': True, 'data': RESULT_DATA})\n"
+        + "except Exception as _sub_ex:\n"
+        + "    _write_resp({'sub_id': _SUB_ID, 'ok': False, 'error': unicode(str(_sub_ex)), 'traceback': unicode(traceback.format_exc())})\n"
+    )
+
+    exec_callable(wrapped_script)
+
+    deadline = time.time() + poll_timeout_sec
+    parsed = None
+    while time.time() < deadline:
+        if File.Exists(resp_file):
+            try:
+                raw_resp = File.ReadAllText(resp_file, UTF8_NO_BOM).lstrip(u"\ufeff")
+                if raw_resp:
+                    candidate = json_loads(raw_resp)
+                    if candidate.get("sub_id") == sub_id:
+                        parsed = candidate
+                        break
+            except Exception:
+                pass
+        System.Threading.Thread.Sleep(50)
+
+    if parsed is None:
+        raise RuntimeError("Subprocess did not write matching IPC response JSON (sub_id={0}) within {1}s.".format(
+            sub_id, poll_timeout_sec
+        ))
+
+    if not parsed.get("ok"):
+        sub_err = parsed.get("error", "Subprocess execution failed")
+        sub_tb = parsed.get("traceback", "")
+        raise RuntimeError(u"{0}\n--- Child Process Traceback ---\n{1}".format(sub_err, sub_tb))
+
+    return parsed.get("data", {})
+
+
+# ==============================================================================
+# 4. Workbench & Editor Lifecycle Helpers
 # ==============================================================================
 def _get_target_system(sys_name=None):
     systems = list(GetAllSystems())
@@ -108,33 +302,52 @@ def _get_target_system(sys_name=None):
         raise RuntimeError("No analysis system exists in current Workbench project.")
     if sys_name:
         return GetSystem(Name=str(sys_name))
+    if len(systems) > 1:
+        log_event("WARN", "Multiple systems present ({0}); defaulting to first system '{1}'.".format(
+            len(systems), systems[0].Name
+        ))
     return systems[0]
 
 
-def _write_utf8_file(file_path, content):
-    File.WriteAllText(file_path, content, UTF8_NO_BOM)
+def _safe_exit_spaceclaim(system):
+    try:
+        geo_container = system.GetContainer(ComponentName="Geometry")
+        geo_container.Exit()
+    except Exception as ex:
+        log_event("DEBUG", "geo_container.Exit() note: " + str(ex))
+    _EDITOR_SESSION["spaceclaim_open"] = False
 
 
-def _read_utf8_file(file_path):
-    if not File.Exists(file_path):
-        return None
-    return File.ReadAllText(file_path, UTF8_NO_BOM).lstrip(u"\ufeff")
+def _safe_exit_mechanical(system):
+    try:
+        model_container = system.GetContainer(ComponentName="Model")
+        model_container.Exit()
+    except Exception as ex:
+        log_event("DEBUG", "model_container.Exit() note: " + str(ex))
+    _EDITOR_SESSION["mechanical_open"] = False
 
 
-def _escape_py_path(p):
-    return p.replace("\\", "\\\\")
+def _model_needs_refresh(model_comp):
+    state_str = str(model_comp.State)
+    # In Workbench, UpToDate / Unfulfilled (after initial solve setup) do not need upstream Refresh;
+    # RefreshRequired / OutOfDate upstream cells require Refresh()
+    return ("Refresh" in state_str) or ("Modified" in state_str)
 
 
 # ==============================================================================
-# 4. Atomic Tool Handlers (Executed Strictly on Workbench Main UI Thread)
+# 5. Atomic Tool Handlers (Executed Strictly on Workbench Main UI Thread)
 # ==============================================================================
 def tool_ping(params):
     systems = list(GetAllSystems())
     return {
         "pong": True,
-        "engine": "Ansys Workbench 2020 R2 IronPython Bridge",
+        "engine": "Ansys Workbench 2020 R2 IronPython Bridge v2",
         "python_version": sys.version,
         "ipc_dir": IPC_TEMP_DIR,
+        "runtime_log": RUNTIME_LOG_FILE,
+        "tick_count": _TICK_COUNTER,
+        "human_hold_lock": _HUMAN_HOLD_LOCK,
+        "editor_session": dict(_EDITOR_SESSION),
         "system_count": len(systems),
     }
 
@@ -158,51 +371,49 @@ def tool_inspect_project(params):
         try:
             eng_data = sys_obj.GetContainer(ComponentName="Engineering Data")
             for mat in eng_data.GetMaterials():
-                materials.append(unicode(mat.Name))
+                materials.append(TEXT_TYPE(mat.Name))
         except Exception:
             pass
 
         systems_info.append({
-            "name": unicode(sys_obj.Name),
-            "display_text": unicode(sys_obj.DisplayText),
+            "name": TEXT_TYPE(sys_obj.Name),
+            "display_text": TEXT_TYPE(sys_obj.DisplayText),
             "cells": cells_info,
             "materials": materials,
         })
 
     return {
         "systems": systems_info,
+        "editor_session": dict(_EDITOR_SESSION),
     }
 
 
 def tool_create_static_structural(params):
-    """Create a Static Structural system and configure Named Selection import rules."""
-    display_name = params.get("display_name", "AI_Human_Structural")
+    display_name = str(params.get("display_name", "AI_Human_Structural"))
     template = GetTemplate(TemplateName="Static Structural", Solver="ANSYS")
     system = template.CreateSystem()
-    system.DisplayText = str(display_name)
+    system.DisplayText = display_name
 
-    # Ensure SpaceClaim Named Selections (Groups) transfer cleanly without prefix filtering issues
     geo_container = system.GetContainer(ComponentName="Geometry")
     geo_props = geo_container.GetGeometryProperties()
     geo_props.GeometryImportNamedSelections = True
     geo_props.GeometryImportNamedSelectionsFilter = ""
 
     return {
-        "system_name": unicode(system.Name),
-        "display_text": unicode(system.DisplayText),
-        "message": "Created Static Structural system and enabled Named Selection import.",
+        "system_name": TEXT_TYPE(system.Name),
+        "display_text": TEXT_TYPE(system.DisplayText),
+        "message": "Created Static Structural system and enabled unrestricted Named Selection import.",
     }
 
 
 def tool_list_materials(params):
-    """List all materials in Engineering Data (captures manual GUI edits immediately)."""
     system = _get_target_system(params.get("system_name"))
     eng_data = system.GetContainer(ComponentName="Engineering Data")
     mat_list = []
     for mat in eng_data.GetMaterials():
-        mat_info = {"name": unicode(mat.Name)}
+        mat_info = {"name": TEXT_TYPE(mat.Name)}
         try:
-            mat_info["description"] = unicode(mat.Description) if mat.Description else ""
+            mat_info["description"] = TEXT_TYPE(mat.Description) if mat.Description else ""
         except Exception:
             mat_info["description"] = ""
         mat_list.append(mat_info)
@@ -214,14 +425,14 @@ def tool_list_materials(params):
         pass
 
     return {
-        "system_name": unicode(system.Name),
+        "system_name": TEXT_TYPE(system.Name),
         "materials": mat_list,
         "model_cell_state": model_state,
     }
 
 
 def tool_create_isotropic_material(params):
-    """Programmatically create an isotropic linear elastic material in Engineering Data."""
+    """Create isotropic linear elastic material with single atomic SetData call."""
     system = _get_target_system(params.get("system_name"))
     mat_name = str(params.get("material_name", "AI_Aluminum_6061"))
     density = float(params.get("density_kg_m3", 2700.0))
@@ -232,15 +443,22 @@ def tool_create_isotropic_material(params):
     mat = eng_data.CreateMaterial(Name=mat_name)
 
     dens_prop = mat.CreateProperty(Name="Density")
-    dens_prop.SetData(Variables=["Density"], Values=[[str(density) + " [kg m^-3]"]])
+    dens_prop.SetData(Index=-1, Variables=["Density"], Values=[[str(density) + " [kg m^-3]"]])
 
-    elas_prop = mat.CreateProperty(Name="Elasticity", Behavior="Isotropic")
-    elas_prop.SetData(Variables=["Young's Modulus"], Values=[[str(youngs_pa) + " [Pa]"]])
-    elas_prop.SetData(Variables=["Poisson's Ratio"], Values=[[str(poisson)]])
+    elas_prop = mat.CreateProperty(
+        Name="Elasticity",
+        Behavior="Isotropic",
+        Qualifiers={"Definition": "", "Behavior": "Isotropic"},
+    )
+    elas_prop.SetData(
+        Index=-1,
+        Variables=["Young's Modulus", "Poisson's Ratio"],
+        Values=[[str(youngs_pa) + " [Pa]"], [str(poisson)]],
+    )
 
     return {
-        "system_name": unicode(system.Name),
-        "created_material": unicode(mat.Name),
+        "system_name": TEXT_TYPE(system.Name),
+        "created_material": TEXT_TYPE(mat.Name),
         "density_kg_m3": density,
         "youngs_modulus_pa": youngs_pa,
         "poissons_ratio": poisson,
@@ -249,34 +467,23 @@ def tool_create_isotropic_material(params):
 
 def tool_build_demo_beam_in_spaceclaim(params):
     """
-    Open SpaceClaim interactively (GUI visible) and generate a 3D cantilever beam
-    with NS_FixedFace (X=0) and NS_LoadFace (X=Length) Named Selections.
+    Open SpaceClaim interactively, build parameterized cantilever beam + Named Selections.
+    If keep_open=False, closes SpaceClaim immediately to release geometry cell lock.
     """
     system = _get_target_system(params.get("system_name"))
     length_mm = float(params.get("length_mm", 100.0))
     width_mm = float(params.get("width_mm", 20.0))
     height_mm = float(params.get("height_mm", 10.0))
+    keep_open = bool(params.get("keep_open", True))
 
     geo_container = system.GetContainer(ComponentName="Geometry")
     geo_container.Edit(IsSpaceClaimGeometry=True, Interactive=True)
+    _EDITOR_SESSION["spaceclaim_open"] = True
 
-    result_file = Path.Combine(IPC_TEMP_DIR, "sc_beam_result.json")
-    if File.Exists(result_file):
-        File.Delete(result_file)
-
-    sc_script_path = Path.Combine(IPC_TEMP_DIR, "sc_build_beam_runtime.py")
-    sc_code = """# Python Script, API Version = V20
-import clr
-clr.AddReference("System.Web.Extensions")
-from System.Web.Script.Serialization import JavaScriptSerializer
-from System.IO import File
-from System.Text import Encoding
-
-ClearAll()
-
-L = {L}
-W = {W}
-H = {H}
+    sc_body = r'''ClearAll()
+L = float(PARAMS["length_mm"])
+W = float(PARAMS["width_mm"])
+H = float(PARAMS["height_mm"])
 
 p1 = Point.Create(MM(0.0), MM(0.0), MM(0.0))
 p2 = Point.Create(MM(L), MM(W), MM(H))
@@ -287,64 +494,89 @@ body.SetName("Cantilever_Beam")
 
 fixed_faces = []
 load_faces = []
-tol = 0.0001  # meters (0.1 mm)
+tol = 0.0001  # SpaceClaim internal kernel always uses SI meters (0.1 mm = 0.0001 m)
 
 for face in body.Faces:
     bbox = face.Shape.GetBoundingBox(Matrix.Identity)
-    min_x = bbox.MinCorner.X
-    max_x = bbox.MaxCorner.X
-    if abs(min_x - 0.0) < tol and abs(max_x - 0.0) < tol:
+    if abs(bbox.MinCorner.X - 0.0) < tol and abs(bbox.MaxCorner.X - 0.0) < tol:
         fixed_faces.append(face)
-    elif abs(min_x - (L / 1000.0)) < tol and abs(max_x - (L / 1000.0)) < tol:
+    elif abs(bbox.MinCorner.X - (L / 1000.0)) < tol and abs(bbox.MaxCorner.X - (L / 1000.0)) < tol:
         load_faces.append(face)
 
-if fixed_faces:
-    res1 = NamedSelection.Create(FaceSelection.Create(fixed_faces[0]), Selection.Empty())
-    res1.CreatedNamedSelection.SetName("NS_FixedFace")
+if not fixed_faces or not load_faces:
+    raise RuntimeError("Failed to locate X=0 or X=L end faces on Cantilever_Beam.")
 
-if load_faces:
-    res2 = NamedSelection.Create(FaceSelection.Create(load_faces[0]), Selection.Empty())
-    res2.CreatedNamedSelection.SetName("NS_LoadFace")
+res1 = NamedSelection.Create(FaceSelection.Create(fixed_faces[0]), Selection.Empty())
+res1.CreatedNamedSelection.SetName("NS_FixedFace")
 
-groups = [g.GetName() for g in GetRootPart().Groups]
-payload = {{
-    "body_name": body.GetName(),
+res2 = NamedSelection.Create(FaceSelection.Create(load_faces[0]), Selection.Empty())
+res2.CreatedNamedSelection.SetName("NS_LoadFace")
+
+groups = [unicode(g.GetName()) for g in GetRootPart().Groups]
+RESULT_DATA = {
+    "body_name": unicode(body.GetName()),
     "dimensions_mm": [L, W, H],
-    "named_selections": groups
-}}
-js = JavaScriptSerializer().Serialize(payload)
-File.WriteAllText("{OUT}", js, Encoding.UTF8)
-""".format(L=length_mm, W=width_mm, H=height_mm, OUT=_escape_py_path(result_file))
+    "named_selections": groups,
+}
+'''
 
-    _write_utf8_file(sc_script_path, sc_code)
-    geo_container.RunScript(ScriptFile=sc_script_path)
+    def _exec_sc(wrapped_code):
+        sc_script_path = Path.Combine(IPC_TEMP_DIR, "sc_build_beam_runtime.py")
+        full_sc = "# Python Script, API Version = V20\r\n" + wrapped_code
+        File.WriteAllText(sc_script_path, full_sc, UTF8_NO_BOM)
+        geo_container.RunScript(ScriptFile=sc_script_path)
 
-    raw_res = _read_utf8_file(result_file)
-    parsed = json_loads(raw_res) if raw_res else {"warning": "SpaceClaim executed script without output file."}
+    geo_res = _run_child_ipc_script(
+        _exec_sc,
+        sc_body,
+        {"length_mm": length_mm, "width_mm": width_mm, "height_mm": height_mm},
+    )
+
+    if not keep_open:
+        _safe_exit_spaceclaim(system)
+
     return {
-        "system_name": unicode(system.Name),
-        "spaceclaim_gui": "Open (Interactive=True)",
-        "geometry_result": parsed,
+        "system_name": TEXT_TYPE(system.Name),
+        "spaceclaim_gui": "Open (Interactive=True)" if keep_open else "Closed (Saved & Released)",
+        "geometry_result": geo_res,
+    }
+
+
+def tool_close_spaceclaim(params):
+    system = _get_target_system(params.get("system_name"))
+    _safe_exit_spaceclaim(system)
+    return {
+        "system_name": TEXT_TYPE(system.Name),
+        "spaceclaim_gui": "Closed",
+        "geometry_state": str(system.GetComponent(Name="Geometry").State),
     }
 
 
 def tool_sync_and_open_mechanical(params):
     """
-    Refresh Model component (syncing user edits in Engineering Data & SpaceClaim)
-    and open Mechanical GUI interactively.
+    Safely release SpaceClaim lock (if open), close Mechanical only if already open & needing Refresh,
+    execute Model.Refresh() cleanly, and open Mechanical interactively.
     """
     system = _get_target_system(params.get("system_name"))
+
+    # Release SpaceClaim session lock only if opened by the bridge (or explicitly forced)
+    if _EDITOR_SESSION["spaceclaim_open"] or params.get("force_close_spaceclaim", False):
+        _safe_exit_spaceclaim(system)
+
     model_comp = system.GetComponent(Name="Model")
     prev_state = str(model_comp.State)
 
-    # Refresh pulls upstream Engineering Data & SpaceClaim changes into Mechanical
+    if _EDITOR_SESSION["mechanical_open"]:
+        _safe_exit_mechanical(system)
+
     model_comp.Refresh()
 
     model_container = system.GetContainer(ComponentName="Model")
     model_container.Edit(Interactive=True)
+    _EDITOR_SESSION["mechanical_open"] = True
 
     return {
-        "system_name": unicode(system.Name),
+        "system_name": TEXT_TYPE(system.Name),
         "previous_model_state": prev_state,
         "current_model_state": str(model_comp.State),
         "mechanical_gui": "Open (Interactive=True)",
@@ -352,168 +584,163 @@ def tool_sync_and_open_mechanical(params):
 
 
 def tool_inspect_mechanical(params):
-    """Query live Mechanical tree: bodies, assigned materials, and Named Selections."""
     system = _get_target_system(params.get("system_name"))
     model_container = system.GetContainer(ComponentName="Model")
 
-    result_file = Path.Combine(IPC_TEMP_DIR, "mech_inspect_result.json")
-    if File.Exists(result_file):
-        File.Delete(result_file)
-
-    mech_code = """
-import clr
-clr.AddReference("System.Web.Extensions")
-from System.Web.Script.Serialization import JavaScriptSerializer
-from System.IO import File
-from System.Text import Encoding
-
-bodies_info = []
+    mech_body = r'''bodies_info = []
 for part in Model.Geometry.Children:
     for body in part.Children:
         if hasattr(body, "Material"):
             bodies_info.append({
-                "name": str(body.Name),
-                "material": str(body.Material),
-                "suppressed": bool(body.Suppressed)
+                "name": unicode(body.Name),
+                "material": unicode(body.Material),
+                "suppressed": bool(body.Suppressed),
             })
 
 ns_list = []
 if Model.NamedSelections is not None:
     for ns in Model.NamedSelections.Children:
-        ns_list.append(str(ns.Name))
+        ns_list.append(unicode(ns.Name))
 
-payload = {
+RESULT_DATA = {
     "bodies": bodies_info,
     "named_selections": ns_list,
-    "analysis_count": len(Model.Analyses)
+    "analysis_count": len(Model.Analyses),
 }
-File.WriteAllText(r"%s", JavaScriptSerializer().Serialize(payload), Encoding.UTF8)
-""" % _escape_py_path(result_file)
+'''
 
-    model_container.SendCommand(Language="Python", Command=mech_code)
-    raw = _read_utf8_file(result_file)
-    if not raw:
-        raise RuntimeError("Mechanical did not write inspection output. Make sure Mechanical is open.")
-    return json_loads(raw)
+    return _run_child_ipc_script(
+        lambda code: model_container.SendCommand(Language="Python", Command=code),
+        mech_body,
+        {},
+    )
 
 
 def tool_setup_and_solve_beam(params):
     """
-    Assign material (e.g., user-modified material from Engineering Data), generate mesh,
-    apply boundary conditions on NS_FixedFace / NS_LoadFace, solve, and return max results.
+    Zero-restart iterative solve when Mechanical is already open and upstream is clean.
+    Only performs Exit -> Refresh -> Edit if upstream Engineering Data / Geometry was modified.
     """
     system = _get_target_system(params.get("system_name"))
-    material_name = str(params.get("material_name", "Structural Steel"))
+    material_name = TEXT_TYPE(params.get("material_name", "Structural Steel"))
     mesh_size_mm = float(params.get("mesh_size_mm", 5.0))
     force_z_n = float(params.get("force_z_newton", -1000.0))
-    fixed_ns = str(params.get("fixed_ns_name", "NS_FixedFace"))
-    load_ns = str(params.get("load_ns_name", "NS_LoadFace"))
+    fixed_ns = TEXT_TYPE(params.get("fixed_ns_name", "NS_FixedFace"))
+    load_ns = TEXT_TYPE(params.get("load_ns_name", "NS_LoadFace"))
+    force_refresh = bool(params.get("force_refresh", False))
 
-    # If Engineering Data was modified while Mechanical was already open, refresh upstream first
     model_comp = system.GetComponent(Name="Model")
-    if "Refresh" in str(model_comp.State) or "Update" in str(model_comp.State) or params.get("force_refresh", True):
-        try:
-            model_comp.Refresh()
-        except Exception:
-            pass
-
     model_container = system.GetContainer(ComponentName="Model")
-    model_container.Edit(Interactive=True)
 
-    result_file = Path.Combine(IPC_TEMP_DIR, "mech_solve_result.json")
-    if File.Exists(result_file):
-        File.Delete(result_file)
+    if force_refresh or _model_needs_refresh(model_comp):
+        log_event("INFO", "Upstream change detected (Model state={0}); cycling Mechanical for clean Refresh.".format(
+            model_comp.State
+        ))
+        if _EDITOR_SESSION["spaceclaim_open"]:
+            _safe_exit_spaceclaim(system)
+        if _EDITOR_SESSION["mechanical_open"]:
+            _safe_exit_mechanical(system)
+        model_comp.Refresh()
+        model_container.Edit(Interactive=True)
+        _EDITOR_SESSION["mechanical_open"] = True
+    elif not _EDITOR_SESSION["mechanical_open"]:
+        model_container.Edit(Interactive=True)
+        _EDITOR_SESSION["mechanical_open"] = True
 
-    mech_code = """
-import clr
-clr.AddReference("System.Web.Extensions")
-from System.Web.Script.Serialization import JavaScriptSerializer
-from System.IO import File
-from System.Text import Encoding
+    mech_solve_body = r'''target_mat = unicode(PARAMS["material_name"])
+mesh_mm = float(PARAMS["mesh_size_mm"])
+force_z = float(PARAMS["force_z_newton"])
+fixed_ns_name = unicode(PARAMS["fixed_ns_name"])
+load_ns_name = unicode(PARAMS["load_ns_name"])
 
-target_mat = "{MAT}"
 assigned_bodies = []
 for part in Model.Geometry.Children:
     for body in part.Children:
         if hasattr(body, "Material") and not body.Suppressed:
             body.Material = target_mat
-            assigned_bodies.append(str(body.Name))
+            assigned_bodies.append(unicode(body.Name))
 
-# Configure Mesh
-Model.Mesh.ElementSize = Quantity("{MESH} [mm]")
+if not assigned_bodies:
+    raise RuntimeError("No active solid bodies found in Mechanical Geometry.")
+
+Model.Mesh.ElementSize = Quantity("{0} [mm]".format(mesh_mm))
 Model.Mesh.GenerateMesh()
 
-# Configure Static Structural Analysis
 analysis = Model.Analyses[0]
 
-# Remove previous AI-created BCs/results to make re-runs idempotent
+# Idempotent cleanup of AI-managed objects while preserving user-created objects
 for child in list(analysis.Children):
-    if str(child.Name).startswith("AI_"):
+    if unicode(child.Name).startswith(u"AI_"):
         child.Delete()
 for child in list(analysis.Solution.Children):
-    if str(child.Name).startswith("AI_"):
+    if unicode(child.Name).startswith(u"AI_"):
         child.Delete()
 
-fixed_objs = ExtAPI.DataModel.GetObjectsByName("{FIXED_NS}")
+fixed_objs = ExtAPI.DataModel.GetObjectsByName(fixed_ns_name)
 if not fixed_objs:
-    raise RuntimeError("Named Selection '{FIXED_NS}' not found in Mechanical.")
+    raise RuntimeError("Named Selection '{0}' not found in Mechanical.".format(fixed_ns_name))
 fixed_sup = analysis.AddFixedSupport()
 fixed_sup.Name = "AI_FixedSupport"
 fixed_sup.Location = fixed_objs[0]
 
-load_objs = ExtAPI.DataModel.GetObjectsByName("{LOAD_NS}")
+load_objs = ExtAPI.DataModel.GetObjectsByName(load_ns_name)
 if not load_objs:
-    raise RuntimeError("Named Selection '{LOAD_NS}' not found in Mechanical.")
+    raise RuntimeError("Named Selection '{0}' not found in Mechanical.".format(load_ns_name))
 force_load = analysis.AddForce()
 force_load.Name = "AI_TipForce"
 force_load.Location = load_objs[0]
 force_load.DefineBy = LoadDefineBy.Components
-force_load.ZComponent.Output.DiscreteValues = [Quantity("{FZ} [N]")]
+force_load.ZComponent.Output.DiscreteValues = [Quantity("{0} [N]".format(force_z))]
 
-# Add Result Probes
 total_def = analysis.Solution.AddTotalDeformation()
 total_def.Name = "AI_TotalDeformation"
 
 eqv_stress = analysis.Solution.AddEquivalentStress()
 eqv_stress.Name = "AI_EquivalentStress"
 
-# Solve
 analysis.Solve(True)
-
-# Activate stress contour in GUI for immediate user visual review
 eqv_stress.Activate()
 
-payload = {{
+RESULT_DATA = {
     "assigned_material": target_mat,
     "assigned_bodies": assigned_bodies,
     "mesh_nodes": int(Model.Mesh.Nodes),
     "mesh_elements": int(Model.Mesh.Elements),
-    "max_total_deformation": str(total_def.Maximum),
-    "max_equivalent_stress": str(eqv_stress.Maximum),
-    "min_equivalent_stress": str(eqv_stress.Minimum)
-}}
-File.WriteAllText(r"{OUT}", JavaScriptSerializer().Serialize(payload), Encoding.UTF8)
-""".format(
-        MAT=material_name.replace('"', '\\"'),
-        MESH=mesh_size_mm,
-        FIXED_NS=fixed_ns,
-        LOAD_NS=load_ns,
-        FZ=force_z_n,
-        OUT=_escape_py_path(result_file),
+    "max_total_deformation": unicode(str(total_def.Maximum)),
+    "max_equivalent_stress": unicode(str(eqv_stress.Maximum)),
+    "min_equivalent_stress": unicode(str(eqv_stress.Minimum)),
+}
+'''
+
+    return _run_child_ipc_script(
+        lambda code: model_container.SendCommand(Language="Python", Command=code),
+        mech_solve_body,
+        {
+            "material_name": material_name,
+            "mesh_size_mm": mesh_size_mm,
+            "force_z_newton": force_z_n,
+            "fixed_ns_name": fixed_ns,
+            "load_ns_name": load_ns,
+        },
+        poll_timeout_sec=30.0,
     )
 
-    model_container.SendCommand(Language="Python", Command=mech_code)
-    raw = _read_utf8_file(result_file)
-    if not raw:
-        raise RuntimeError("Mechanical solve script did not produce result JSON. Check Mechanical Messages pane.")
-    return json_loads(raw)
+
+def tool_save_project(params):
+    file_path = params.get("file_path")
+    if file_path:
+        Save(FilePath=str(file_path), Overwrite=True)
+    else:
+        Save(Overwrite=True)
+    return {"saved": True, "file_path": file_path or "Active Project"}
 
 
 def tool_exec_custom_script(params):
-    """
-    Escape hatch for advanced AI commands: execute custom code in Workbench,
-    SpaceClaim, or Mechanical on the UI thread.
-    """
+    if not ALLOW_CUSTOM_EXEC:
+        raise RuntimeError(
+            "exec_custom_script is disabled by default for security. "
+            "Set environment variable ANSYS_ALLOW_CUSTOM_EXEC=1 to enable."
+        )
     target = params.get("target", "workbench").lower()
     code = params.get("code", "")
     if not code:
@@ -522,12 +749,12 @@ def tool_exec_custom_script(params):
     if target == "workbench":
         local_ns = {}
         exec(code, _WB_GLOBALS, local_ns)
-        return {"executed_in": "workbench", "result": str(local_ns.get("RESULT", "OK"))}
+        return {"executed_in": "workbench", "result": TEXT_TYPE(local_ns.get("RESULT", "OK"))}
     elif target == "spaceclaim":
         system = _get_target_system(params.get("system_name"))
         geo = system.GetContainer(ComponentName="Geometry")
         temp_sc = Path.Combine(IPC_TEMP_DIR, "custom_sc_cmd.py")
-        _write_utf8_file(temp_sc, code)
+        File.WriteAllText(temp_sc, code, UTF8_NO_BOM)
         geo.RunScript(ScriptFile=temp_sc)
         return {"executed_in": "spaceclaim", "script_file": temp_sc}
     elif target == "mechanical":
@@ -546,35 +773,105 @@ ACTION_HANDLERS = {
     "list_materials": tool_list_materials,
     "create_isotropic_material": tool_create_isotropic_material,
     "build_demo_beam_in_spaceclaim": tool_build_demo_beam_in_spaceclaim,
+    "close_spaceclaim": tool_close_spaceclaim,
     "sync_and_open_mechanical": tool_sync_and_open_mechanical,
     "inspect_mechanical": tool_inspect_mechanical,
     "setup_and_solve_beam": tool_setup_and_solve_beam,
+    "save_project": tool_save_project,
     "exec_custom_script": tool_exec_custom_script,
 }
 
 
 # ==============================================================================
-# 5. UI Thread Dispatcher & Floating Status HUD
+# 6. UI Thread Dispatcher, Modal Guard & Interactive 3-State HUD
 # ==============================================================================
+def _has_open_modal_dialog():
+    # 1. Check WinForms modal forms
+    try:
+        for frm in WinForms.Application.OpenForms:
+            if frm is not _HUD_FORM and frm.Visible and frm.Modal:
+                return True
+    except Exception:
+        pass
+    # 2. Check Win32/WPF modal lock: if main process window is disabled, a modal dialog is active
+    try:
+        import ctypes
+        hwnd = System.Diagnostics.Process.GetCurrentProcess().MainWindowHandle.ToInt64()
+        if hwnd != 0 and ctypes.windll.user32.IsWindowEnabled(hwnd) == 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _set_hud_status(text, bg_rgb):
     global _HUD_FORM
     if _HUD_FORM is not None and not _HUD_FORM.IsDisposed:
-        _HUD_FORM.StatusLabel.Text = text
-        _HUD_FORM.BackColor = Drawing.Color.FromArgb(*bg_rgb)
-        _HUD_FORM.Refresh()
+        try:
+            _HUD_FORM.StatusLabel.Text = text
+            _HUD_FORM.BackColor = Drawing.Color.FromArgb(*bg_rgb)
+            _HUD_FORM.Refresh()
+        except Exception:
+            pass
+
+
+def _refresh_idle_hud():
+    if _HUMAN_HOLD_LOCK:
+        _set_hud_status(
+            u"⏸ 人工独占锁定中 (AI 指令已挂起排队)\n改完材料/几何后点击右侧按钮恢复 AI 接管",
+            (214, 234, 248),
+        )
+    else:
+        _set_hud_status(
+            u"🟢 空闲就绪 | {0}:{1}\n你可随时编辑 GUI，或点击右侧按钮暂停 AI".format(BRIDGE_HOST, BRIDGE_PORT),
+            (226, 245, 233),
+        )
 
 
 def _on_ui_timer_tick(sender, event_args):
     """Runs strictly on Workbench's main WinForms UI thread every 200ms."""
+    global _TICK_COUNTER, _QUEUE_COUNT
+    _TICK_COUNTER += 1
+
+    # Write initial 50 ticks (first 10 seconds) + periodic heartbeats for P0-1 Spike verification
+    if _TICK_COUNTER <= 50 or (_TICK_COUNTER % 300 == 0):
+        try:
+            File.AppendAllText(
+                TICK_LOG_FILE,
+                "tick={0} ts={1}\r\n".format(_TICK_COUNTER, System.DateTime.Now.ToString("HH:mm:ss.fff")),
+                UTF8_NO_BOM,
+            )
+        except Exception:
+            pass
+
+    # Human-in-the-loop safety lock: never execute AI actions while user holds lock or has modal dialog open
+    if _HUMAN_HOLD_LOCK or _has_open_modal_dialog():
+        return
+
     deq_ok, item = _REQUEST_QUEUE.TryDequeue()
     if not deq_ok or item is None:
+        return
+
+    Monitor.Enter(_QUEUE_LOCK)
+    try:
+        _QUEUE_COUNT = max(0, _QUEUE_COUNT - 1)
+    finally:
+        Monitor.Exit(_QUEUE_LOCK)
+
+    if item.is_cancelled():
+        log_event("WARN", "Skipped expired/cancelled request id={0} action={1}".format(
+            item.payload.get("id"), item.payload.get("action")
+        ))
         return
 
     action = item.payload.get("action", "")
     params = item.payload.get("params") or {}
     req_id = item.payload.get("id", "1")
+    t0 = time.time()
 
-    _set_hud_status(u"AI 执行中: {0} ... (请勿点击模型树)".format(action), (255, 244, 206))
+    log_event("INFO", "Executing action='{0}' id='{1}'".format(action, req_id))
+    _set_hud_status(u"🟡 AI 执行中: {0} ...\n(求解或刷新期间界面等待属正常现象)".format(action), (255, 244, 206))
+
     try:
         handler = ACTION_HANDLERS.get(action)
         if handler is None:
@@ -586,126 +883,266 @@ def _on_ui_timer_tick(sender, event_args):
             "action": action,
             "data": data,
         }
+        elapsed_ms = int((time.time() - t0) * 1000)
+        log_event("INFO", "Completed action='{0}' id='{1}' in {2}ms".format(action, req_id, elapsed_ms))
     except Exception as ex:
+        tb_str = TEXT_TYPE(traceback.format_exc())
+        log_event("ERROR", "Failed action='{0}' id='{1}': {2}\n{3}".format(action, req_id, ex, tb_str))
         item.response = {
             "id": req_id,
             "ok": False,
             "action": action,
-            "error": unicode(str(ex)),
-            "traceback": unicode(traceback.format_exc()),
+            "error": TEXT_TYPE(str(ex)),
+            "traceback": tb_str,
         }
     finally:
-        _set_hud_status(
-            u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT),
-            (226, 245, 233),
-        )
+        _refresh_idle_hud()
         item.done_event.Set()
 
 
 # ==============================================================================
-# 6. Background TCP Socket Listener Thread (Does NOT touch Ansys APIs)
+# 7. Multi-Client Background TCP Server (With Auth, Backpressure & Error Reporting)
 # ==============================================================================
-def _tcp_listener_worker():
-    global _TCP_LISTENER, _SERVER_RUNNING
-    ip_addr = IPAddress.Any if BRIDGE_HOST == "0.0.0.0" else IPAddress.Parse(BRIDGE_HOST)
-    _TCP_LISTENER = TcpListener(ip_addr, BRIDGE_PORT)
-    _TCP_LISTENER.Start()
+def _handle_single_client(client):
+    global _QUEUE_COUNT
+    try:
+        stream = client.GetStream()
+        reader = StreamReader(stream, UTF8_NO_BOM)
+        writer = StreamWriter(stream, UTF8_NO_BOM)
+        writer.AutoFlush = True
 
-    while _SERVER_RUNNING:
-        client = None
-        try:
-            client = _TCP_LISTENER.AcceptTcpClient()
-            stream = client.GetStream()
-            reader = StreamReader(stream, UTF8_NO_BOM)
-            writer = StreamWriter(stream, UTF8_NO_BOM)
-            writer.AutoFlush = True
+        while client.Connected and _SERVER_RUNNING:
+            line = reader.ReadLine()
+            if line is None:
+                break
+            line = line.Trim().lstrip(u"\ufeff")
+            if not line:
+                continue
 
-            while client.Connected and _SERVER_RUNNING:
-                line = reader.ReadLine()
-                if line is None:
-                    break
-                line = line.Trim()
-                if not line:
-                    continue
+            try:
+                payload = json_loads(line)
+            except Exception as parse_err:
+                writer.WriteLine(json_dumps({"ok": False, "error": "Invalid JSON: " + str(parse_err)}))
+                continue
 
-                try:
-                    payload = json_loads(line)
-                except Exception as parse_err:
-                    err_resp = json_dumps({"ok": False, "error": "Invalid JSON: " + str(parse_err)})
-                    writer.WriteLine(err_resp)
-                    continue
+            req_id = payload.get("id", "unknown")
 
-                req_item = BridgeRequestItem(payload)
-                _REQUEST_QUEUE.Enqueue(req_item)
+            if BRIDGE_TOKEN and payload.get("token", "") != BRIDGE_TOKEN:
+                log_event("WARN", "Rejected unauthorized request id=" + str(req_id))
+                writer.WriteLine(json_dumps({"id": req_id, "ok": False, "error": "Unauthorized: invalid bridge token."}))
+                continue
 
-                # Wait on background thread (up to 10 minutes for heavy mesh/solve)
-                completed = req_item.done_event.WaitOne(600000)
-                if not completed:
-                    resp = {"id": payload.get("id"), "ok": False, "error": "UI thread execution timed out (600s)."}
+            # Bypass UI queue for ping so health checks return immediately even under human lock or heavy solve
+            if payload.get("action") == "ping":
+                ping_resp = {
+                    "id": req_id,
+                    "ok": True,
+                    "action": "ping",
+                    "data": {
+                        "pong": True,
+                        "engine": "Ansys Workbench 2020 R2 IronPython Bridge v2",
+                        "python_version": sys.version,
+                        "ipc_dir": IPC_TEMP_DIR,
+                        "runtime_log": RUNTIME_LOG_FILE,
+                        "tick_count": _TICK_COUNTER,
+                        "queue_depth": _QUEUE_COUNT,
+                        "human_hold_lock": _HUMAN_HOLD_LOCK,
+                        "editor_session": dict(_EDITOR_SESSION),
+                    },
+                }
+                writer.WriteLine(json_dumps(ping_resp))
+                continue
+
+            Monitor.Enter(_QUEUE_LOCK)
+            try:
+                if _QUEUE_COUNT >= MAX_QUEUE_DEPTH:
+                    over_limit = True
                 else:
-                    resp = req_item.response
+                    _QUEUE_COUNT += 1
+                    over_limit = False
+            finally:
+                Monitor.Exit(_QUEUE_LOCK)
 
-                writer.WriteLine(json_dumps(resp))
+            if over_limit:
+                writer.WriteLine(json_dumps({"id": req_id, "ok": False, "error": "Server busy: queue depth exceeded."}))
+                continue
+
+            timeout_ms = int(payload.get("timeout_ms", 600000))
+            timeout_ms = max(5000, min(timeout_ms, 7200000))  # Clamp between 5s and 2h
+
+            req_item = BridgeRequestItem(payload, timeout_ms)
+            _REQUEST_QUEUE.Enqueue(req_item)
+
+            completed = req_item.done_event.WaitOne(timeout_ms)
+            if not completed:
+                req_item.try_mark_cancelled()
+                log_event("ERROR", "Request timed out ({0}ms) id={1} action={2}".format(
+                    timeout_ms, req_id, payload.get("action")
+                ))
+                resp = {
+                    "id": req_id,
+                    "ok": False,
+                    "error": "UI thread execution timed out after {0}s (human hold lock or long solver job).".format(
+                        int(timeout_ms / 1000)
+                    ),
+                }
+            else:
+                resp = req_item.response
+
+            writer.WriteLine(json_dumps(resp))
+    except Exception as client_ex:
+        log_event("DEBUG", "Client connection closed: " + str(client_ex))
+    finally:
+        try:
+            client.Close()
         except Exception:
             pass
-        finally:
-            if client is not None:
-                try:
-                    client.Close()
-                except Exception:
-                    pass
+
+
+def _tcp_accept_loop():
+    global _SERVER_RUNNING
+    while _SERVER_RUNNING:
+        try:
+            client = _TCP_LISTENER.AcceptTcpClient()
+            worker = Thread(ThreadStart(lambda c=client: _handle_single_client(c)))
+            worker.IsBackground = True
+            worker.Start()
+        except Exception as ex:
+            if _SERVER_RUNNING:
+                log_event("ERROR", "AcceptTcpClient error: " + str(ex))
+            break
 
 
 class CopilotHudForm(WinForms.Form):
-    """Lightweight non-modal HUD indicating Human vs AI turn state."""
+    """Interactive 3-state HUD with Human Exclusive Hold Toggle."""
     def __init__(self):
         WinForms.Form.__init__(self)
-        self.Text = u"Ansys 2020 R2 人机共建桥 (AI Co-Pilot Bridge)"
-        self.Width = 390
-        self.Height = 92
+        self.Text = u"Ansys 2020 R2 人机共建桥 v2"
+        self.Width = 460
+        self.Height = 96
         self.FormBorderStyle = WinForms.FormBorderStyle.FixedToolWindow
         self.TopMost = True
         self.StartPosition = WinForms.FormStartPosition.Manual
         screen = WinForms.Screen.PrimaryScreen.WorkingArea
-        self.Location = Drawing.Point(max(20, screen.Width - 410), 25)
+        self.Location = Drawing.Point(max(20, screen.Width - 480), 25)
         self.BackColor = Drawing.Color.FromArgb(226, 245, 233)
+
+        btn = WinForms.Button()
+        btn.Text = u"⏸ 人工独占"
+        btn.Width = 96
+        btn.Dock = WinForms.DockStyle.Right
+        btn.BackColor = Drawing.Color.White
+        btn.Font = Drawing.Font("Microsoft YaHei UI", 8.5)
+        btn.Click += self._on_toggle_lock
+        self.ToggleBtn = btn
 
         lbl = WinForms.Label()
         lbl.Dock = WinForms.DockStyle.Fill
-        lbl.Padding = WinForms.Padding(10, 8, 10, 8)
-        lbl.Font = Drawing.Font("Microsoft YaHei UI", 9.0)
-        lbl.Text = u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT)
-        self.Controls.Add(lbl)
+        lbl.Padding = WinForms.Padding(10, 8, 6, 8)
+        lbl.Font = Drawing.Font("Microsoft YaHei UI", 8.8)
+        lbl.Text = u"初始化中..."
         self.StatusLabel = lbl
 
+        self.Controls.Add(lbl)
+        self.Controls.Add(btn)
         self.FormClosing += self._on_closing
 
+    def _on_toggle_lock(self, sender, args):
+        global _HUMAN_HOLD_LOCK
+        _HUMAN_HOLD_LOCK = not _HUMAN_HOLD_LOCK
+        self.ToggleBtn.Text = u"▶ 恢复 AI" if _HUMAN_HOLD_LOCK else u"⏸ 人工独占"
+        log_event("INFO", "Human hold lock toggled to " + str(_HUMAN_HOLD_LOCK))
+        _refresh_idle_hud()
+
     def _on_closing(self, sender, args):
-        # Hide instead of disposing when user clicks 'X', keeping the UI timer alive
         if args.CloseReason == WinForms.CloseReason.UserClosing:
             args.Cancel = True
             self.WindowState = WinForms.FormWindowState.Minimized
 
 
+def stop_bridge():
+    global _SERVER_RUNNING, _TCP_LISTENER, _UI_TIMER, _HUD_FORM
+    _SERVER_RUNNING = False
+    if _UI_TIMER is not None:
+        try:
+            _UI_TIMER.Stop()
+        except Exception:
+            pass
+    if _TCP_LISTENER is not None:
+        try:
+            _TCP_LISTENER.Stop()
+        except Exception:
+            pass
+    if _HUD_FORM is not None and not _HUD_FORM.IsDisposed:
+        try:
+            _HUD_FORM.Dispose()
+        except Exception:
+            pass
+    _WB_GLOBALS["_ANSYS_AI_BRIDGE_RUNNING"] = False
+    log_event("INFO", "Bridge server stopped.")
+
+
 def start_bridge():
-    global _UI_TIMER, _HUD_FORM
+    global _SERVER_RUNNING, _TCP_LISTENER, _UI_TIMER, _HUD_FORM, _TICK_COUNTER
+
+    # Singleton protection: prevent duplicate port binding on repeated script execution
+    if _WB_GLOBALS.get("_ANSYS_AI_BRIDGE_RUNNING"):
+        log_event("INFO", "start_bridge() called while already active; skipping duplicate bind.")
+        if _HUD_FORM is not None and not _HUD_FORM.IsDisposed:
+            _HUD_FORM.WindowState = WinForms.FormWindowState.Normal
+            _HUD_FORM.Show()
+        return
+
+    _TICK_COUNTER = 0
+    if File.Exists(TICK_LOG_FILE):
+        try:
+            File.Delete(TICK_LOG_FILE)
+        except Exception:
+            pass
+
+    if _HUD_FORM is not None and not _HUD_FORM.IsDisposed:
+        try:
+            _HUD_FORM.Dispose()
+        except Exception:
+            pass
+
     _HUD_FORM = CopilotHudForm()
     _HUD_FORM.Show()
 
+    # Bind socket synchronously BEFORE declaring Ready so bind errors turn HUD RED immediately
+    try:
+        ip_addr = IPAddress.Any if BRIDGE_HOST == "0.0.0.0" else IPAddress.Parse(BRIDGE_HOST)
+        _TCP_LISTENER = TcpListener(ip_addr, BRIDGE_PORT)
+        _TCP_LISTENER.Start()
+    except Exception as bind_ex:
+        err_msg = u"❌ 端口绑定失败 ({0}:{1})\n{2}".format(BRIDGE_HOST, BRIDGE_PORT, bind_ex)
+        log_event("FATAL", err_msg)
+        _set_hud_status(err_msg, (250, 219, 216))
+        return
+
+    _SERVER_RUNNING = True
+    _WB_GLOBALS["_ANSYS_AI_BRIDGE_RUNNING"] = True
+
     _UI_TIMER = WinForms.Timer()
-    _UI_TIMER.Interval = 200  # 200ms UI-thread poll: <0.1ms overhead when idle
+    _UI_TIMER.Interval = 200
     _UI_TIMER.Tick += _on_ui_timer_tick
     _UI_TIMER.Start()
 
-    bg_thread = Thread(ThreadStart(_tcp_listener_worker))
+    bg_thread = Thread(ThreadStart(_tcp_accept_loop))
     bg_thread.IsBackground = True
-    bg_thread.Name = "Ansys2020R2_AIBridge_TCP"
+    bg_thread.Name = "Ansys2020R2_AIBridge_Accept"
     bg_thread.Start()
 
+    _refresh_idle_hud()
+    log_event("INFO", "Bridge LIVE on {0}:{1} (custom_exec={2}, token_auth={3})".format(
+        BRIDGE_HOST, BRIDGE_PORT, ALLOW_CUSTOM_EXEC, bool(BRIDGE_TOKEN)
+    ))
     print("==============================================================")
-    print("[AI Bridge] Ansys 2020 R2 Human-AI Bridge is LIVE on {0}:{1}".format(BRIDGE_HOST, BRIDGE_PORT))
-    print("[AI Bridge] GUI is completely unlocked. Waiting for AI or User actions...")
+    print("[AI Bridge v2] LIVE on {0}:{1}".format(BRIDGE_HOST, BRIDGE_PORT))
+    print("[AI Bridge v2] Runtime Log : {0}".format(RUNTIME_LOG_FILE))
+    print("[AI Bridge v2] Tick Log    : {0}".format(TICK_LOG_FILE))
     print("==============================================================")
 
 
-start_bridge()
+if os.environ.get("ANSYS_BRIDGE_NO_AUTOSTART", "0") != "1":
+    start_bridge()

@@ -1,29 +1,32 @@
-# Ansys 2020 R2 人机共建自动化验证套件 (Human-AI Co-building PoC)
+# Ansys 2020 R2 人机共建自动化验证套件 (Human-AI Co-building PoC v2)
 
 面向 **Ansys 2020 R2（Workbench + Engineering Data + SpaceClaim + Mechanical）** 的非阻塞“前台 GUI 人工操作 + 外部 AI 脚本驱动”协同验证工程。
 
-> 完整架构设计、线程模型原理解析、2020 R2 专属避坑细节与分步测试手册请查阅：
+> 完整架构设计、双模式启动机制、编辑器 `Exit/Refresh` 状态机、安全边界与真机 6 步验收表请查阅：
 > **[docs/ARCHITECTURE_AND_GUIDE.md](docs/ARCHITECTURE_AND_GUIDE.md)**
 
-## 快速开始（3 步跑通人机共建闭环）
+## 核心特性 (v2 加固版)
 
-1. **启动带通信桥的 Ansys Workbench 2020 R2 前台界面**（在 Windows 工作站上双击）：
-   ```bat
-   start_ansys_2020r2_bridge.bat
-   ```
-   启动后屏幕右上角会出现绿色的状态条：`空闲 (人机共建就绪) | 监听端口: 18080`，此时 Workbench GUI 完全自由可点。
+* **双启动模式**：既支持一键安装为 **Project 级 ACT 扩展**（`install_act_extension.bat`，随 Workbench 官方生命周期自启并提供顶部工具栏开关），也支持命令行 `RunWB2.exe -I -R`（`start_ansys_2020r2_bridge.bat`）启动。
+* **严格编辑器状态机**：在 `Model.Refresh()` 前自动释放 SpaceClaim 几何锁；进入 Mechanical 后支持**原地零重启迭代求解**，避免反复开关进程。
+* **代码级人机防冲突双锁**：内置模态对话框自动避让（用户打开弹窗时自动推迟出队）及悬浮窗 **`[⏸ 人工独占]`** 硬件切换按钮。
+* **全参数化子进程 IPC 与异常透传**：零代码字符串插值，子进程报错堆栈完整回传至客户端，内置 `tick.log` 与 `bridge_runtime.log` 全链路可观测日志。
+* **安全基线**：默认仅绑定 `127.0.0.1`、支持 `ANSYS_BRIDGE_TOKEN` 鉴权、超时任务自动取消防诈尸。
 
-2. **运行五阶段人机共建验证向导**（可在 Windows 本机运行，也可在 Mac/Linux 远程指向 Windows IP 运行，零第三方库依赖）：
-   ```bash
-   python3 ai_controller/poc_human_ai_collab.py --host 127.0.0.1 --port 18080
-   ```
+## 快速开始
 
-3. **按终端提示体验“AI 建系统与 SpaceClaim 几何 -> 人工手动修改 Engineering Data 材料 -> AI 自动感知新材料、刷新打开 Mechanical、划分网格求解并回传云图结果”全流程**。
+### 1. 在 Windows（Ansys 2020 R2）上启动通信桥（二选一）
+* **推荐（ACT 扩展模式）**：双击 `install_act_extension.bat`，打开 Workbench -> `Extensions -> Manage Extensions` 勾选 **`AICopilotBridge`**。
+* **命令行交互模式**：直接双击 `start_ansys_2020r2_bridge.bat`。
 
-## 核心文件索引
+看到屏幕右上角出现绿色悬浮窗 **`🟢 空闲就绪 | 127.0.0.1:18080`** 即表示挂载成功。
 
-* `start_ansys_2020r2_bridge.bat`：Windows 端一键交互式启动脚本（自动定位 `v202\Framework\bin\Win64\RunWB2.exe`）。
-* `ansys_bridge/bridge_server.wbjn`：运行在 Workbench 2020 R2 IronPython 2.7 内的 `.NET` 异步 TCP 监听 + WinForms 主线程安全调度器 + 原子工具集。
-* `ansys_bridge/templates/`：可在 SpaceClaim / Mechanical 内置脚本编辑器中单独打开调试的参考模板。
-* `ai_controller/ansys_client.py`：外部 Python 3 客户端 SDK 及大模型 Function Calling Schema 定义。
-* `ai_controller/poc_human_ai_collab.py`：交互式人机协同验证主程序。
+### 2. 运行五阶段人机共建验证向导
+```bash
+python3 ai_controller/poc_human_ai_collab.py --host 127.0.0.1 --port 18080
+```
+
+### 3. 运行本地协议与异常韧性单元测试
+```bash
+python3 -m unittest discover -s tests -v
+```
