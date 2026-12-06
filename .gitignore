@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# macOS / Windows OS files
+.DS_Store
+Thumbs.db
+
+# Ansys Workbench / SpaceClaim / Mechanical runtime artifacts
+*.wbpj
+*_files/
+*.bak
+*.lock
+*.err
+*.out

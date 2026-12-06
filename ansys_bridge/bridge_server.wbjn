@@ -26,12 +26,14 @@ import System
 from System.IO import Path, File, StreamReader, StreamWriter
 from System.Net import IPAddress
 from System.Net.Sockets import TcpListener
-from System.Text import Encoding
+from System.Text import Encoding, UTF8Encoding
 from System.Threading import Thread, ThreadStart, ManualResetEvent
 from System.Collections.Concurrent import ConcurrentQueue
 from System.Web.Script.Serialization import JavaScriptSerializer
 import System.Windows.Forms as WinForms
 import System.Drawing as Drawing
+
+UTF8_NO_BOM = UTF8Encoding(False)
 
 # ==============================================================================
 # 1. Cross-Environment JSON Utility (Works without CPython/IronPython Lib/json)
@@ -110,13 +112,13 @@ def _get_target_system(sys_name=None):
 
 
 def _write_utf8_file(file_path, content):
-    File.WriteAllText(file_path, content, Encoding.UTF8)
+    File.WriteAllText(file_path, content, UTF8_NO_BOM)
 
 
 def _read_utf8_file(file_path):
     if not File.Exists(file_path):
         return None
-    return File.ReadAllText(file_path, Encoding.UTF8)
+    return File.ReadAllText(file_path, UTF8_NO_BOM).lstrip(u"\ufeff")
 
 
 def _escape_py_path(p):
@@ -614,8 +616,8 @@ def _tcp_listener_worker():
         try:
             client = _TCP_LISTENER.AcceptTcpClient()
             stream = client.GetStream()
-            reader = StreamReader(stream, Encoding.UTF8)
-            writer = StreamWriter(stream, Encoding.UTF8)
+            reader = StreamReader(stream, UTF8_NO_BOM)
+            writer = StreamWriter(stream, UTF8_NO_BOM)
             writer.AutoFlush = True
 
             while client.Connected and _SERVER_RUNNING:
