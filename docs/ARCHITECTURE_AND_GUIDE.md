@@ -79,7 +79,17 @@ flowchart TB
 
 ### 2.3 线程行为边界说明（空闲期 vs 执行期）
 * **空闲期（用户操作回合）**：`WinForms.Timer` 每 `200ms` 检查一次队列（队列为空时耗时 `< 0.1ms`），Workbench / Engineering Data / SpaceClaim / Mechanical 界面完全自由响应。
-* **执行期（AI 动作与前台求解回合）**：Workbench 的 `SendCommand(...)` 与 `RunScript(...)` 为**同步阻塞 IPC**。当 AI 触发 `Refresh()`、网格生成或 `analysis.Solve(True)` 前台求解时，UI 主线程会像人工手动点击 `Solve` 一样进入计算等待状态，待求解完成后恢复交互。客户端采用**分级超时策略**（如 `ping` 10s、常规建模 180~360s、`setup_and_solve_beam` 默认 1800s，最高支持 7200s），避免大型模型求解中途断连。
+* **执行期（AI 动作与前台求解回合）**：Workbench 的 `SendCommand(...)` 与 `RunScript(...)` 为**同步阻塞 IPC**（待真机实测确认）。当 AI 触发 `Refresh()`、网格生成或 `analysis.Solve(True)` 前台求解时，UI 主线程会像人工手动点击 `Solve` 一样进入计算等待状态，待求解完成后恢复交互。客户端采用**分级超时策略**（如 `ping` 10s、常规建模 180~360s、`setup_and_solve_beam` 默认 1800s，最高支持 7200s），避免大型模型求解中途断连。
+
+### 2.4 四大模块脚本引擎与跨进程驱动机制
+本方案中，外部控制端（[ansys_client.py](file:///Users/MBP/workspace/ai/ai-stco/ai_controller/ansys_client.py)）运行于标准 **Python 3**，通过 TCP 发送指令给运行在 **Workbench IronPython 2.7.4（.NET CLR）** 中的 [bridge_server.wbjn](file:///Users/MBP/workspace/ai/ai-stco/ansys_bridge/bridge_server.wbjn)，再由通信桥按模块职责分别驱动：
+
+| 目标模块 | 底层脚本类型 / API 体系 | 跨进程调用与通信方式 | 典型核心 API 示例 |
+| :--- | :--- | :--- | :--- |
+| **Workbench**（项目流程图） | **Workbench Journal / IronPython 2.7**<br/>（全局函数 + 组件容器 API） | 直接在 Workbench 主 UI 线程内同步执行 | `GetTemplate()`、`CreateSystem()`、`GetAllSystems()`、`GetSystem()`、`GetComponent("Model").Refresh()`、`Save()` |
+| **Engineering Data**（材料属性） | **Workbench 级 IronPython 2.7**<br/>（无需开子进程，同进程内执行） | 通过 `system.GetContainer(ComponentName="Engineering Data")` 获取容器直接调用 | `eng_data.GetMaterials()`、`eng_data.CreateMaterial(Name=...)`、`mat.CreateProperty(...)`、`SetData(...)` |
+| **SpaceClaim**（三维几何前处理） | **SpaceClaim IronPython API**<br/>（脚本头声明 `# Python Script, API Version = V20`） | `geo_container.Edit(IsSpaceClaimGeometry=True, Interactive=True)` 打开前台窗口；参数经 `current_sub_req.json` 传递，通过 **`geo_container.RunScript(ScriptFile=...)`** 下发执行并写回 `current_sub_resp.json` | `ClearAll()`、`Point.Create(MM(...))`、`BlockBody.Create(...)`、`GetRootPart().Bodies`、`NamedSelection.Create(...)` |
+| **Mechanical**（网格/载荷/求解/后处理） | **Mechanical IronPython API**<br/>（`Model` 与 `ExtAPI.DataModel` 对象模型） | `model_container.Edit(Interactive=True)` 打开前台窗口；参数经 `current_sub_req.json` 传递，通过 **`model_container.SendCommand(Language="Python", Command=...)`** 注入执行并写回 `current_sub_resp.json` | `body.Material = ...`、`Model.Mesh.GenerateMesh()`、`Model.Analyses[0].AddFixedSupport()`、`AddForce()`、`Solve(True)`、`AddEquivalentStress()` |
 
 ---
 
@@ -94,7 +104,7 @@ flowchart TB
    * 仅当检测到用户中途又去上游修改了 `Engineering Data` 导致 `Model` 变为 `RefreshRequired` 时，才自动执行 `Mechanical Exit -> Refresh -> Edit` 安全闭环。
 
 ### 3.2 代码级人机防冲突双锁（而非仅视觉提示）
-1. **模态对话框自动避让**：每次 `Timer.Tick` 自动遍历 `WinForms.Application.OpenForms`，只要检测到工程师正打开任何模态属性弹窗（`frm.Modal == True`），AI 请求自动留在队列中推迟执行，绝不在用户填表半途强插指令。
+1. **模态对话框自动避让**：每次 `Timer.Tick` 除了遍历 `WinForms.Application.OpenForms`（`frm.Modal == True`），还结合 Win32 `IsWindowEnabled` 检测 Workbench 主窗口是否因 WPF 或原生系统模态弹窗被阻塞，一旦检测到弹窗，AI 请求自动留在队列中推迟执行，绝不在用户填表半途强插指令。
 2. **HUD 硬件级 `[⏸ 人工独占]` 按钮**：右上角悬浮窗提供一键切换按钮。用户点击锁定后（悬浮窗变蓝），所有到达的 AI 指令一律挂起排队，直到用户改完材料/几何点击 `[▶ 恢复 AI]`。
 3. **超时自动作废防“诈尸”**：若某条 AI 指令因人工长时间锁定或前序长任务而等待超时，后台线程立即调用 `req_item.try_mark_cancelled()`，后续 UI 线程出队时直接跳过并记录日志，杜绝陈旧指令事后意外生效。
 
@@ -131,6 +141,7 @@ ai-stco/
 │       └── main.py                        # ACT 入口桥接脚本
 ├── ansys_bridge/
 │   ├── bridge_server.wbjn                 # [核心服务端 v2] 非阻塞 TCP 桥、状态机、安全锁与原子工具集
+│   ├── spike_probe.wbjn                   # [5 分钟真机探针] 一键验证 Timer/全局符号/BoundingBox 单位
 │   └── templates/                         # SpaceClaim V20 / Mechanical 独立调试参考脚本
 ├── ai_controller/
 │   ├── ansys_client.py                    # [外部控制 SDK v2] 分级超时、ID 校验、Token 鉴权与 Tool Schemas

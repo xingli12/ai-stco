@@ -4,6 +4,9 @@
 
 > 完整架构设计、双模式启动机制、编辑器 `Exit/Refresh` 状态机、安全边界与真机 6 步验收表请查阅：
 > **[docs/ARCHITECTURE_AND_GUIDE.md](docs/ARCHITECTURE_AND_GUIDE.md)**
+>
+> 四大模块（Workbench / Engineering Data / SpaceClaim V20 / Mechanical）底层 API 与常用方法详尽速查表请查阅：
+> **[docs/ANSYS_2020R2_API_REFERENCE.md](docs/ANSYS_2020R2_API_REFERENCE.md)**
 
 ## 核心特性 (v2 加固版)
 
