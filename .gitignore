@@ -16,3 +16,6 @@ Thumbs.db
 *.lock
 *.err
 *.out
+
+# Large archives (published via GitHub Releases)
+*.7z
