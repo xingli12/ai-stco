@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Direct-Write Calibration, Verification & DOE Engine (calib_direct.py).
+Implements ALL converged Review fixes:
+- P0 #1 : External CTE strictly in ppm/C; converted to 1/C only at bridge boundary.
+- P0 #3B: RoundInvalidated carries invalidation_scopes from interrupts.jsonl;
+          if 'mesh' or 'prep' in scopes, removes affected leg(s) from prepped_legs!
+- P0 #4 : Unified residual sign: residual_um = sim_um - measured_um.
+- P1 #6 : Enforces unified solve budget gate (BUDGET_EXHAUSTED) & BLOCKED_LICENSE (no budget charge, no retry).
+- P1 #7 : resume cache key binds parameter fingerprint (leg, temp_c, round, material, cte_ppm, tref_c).
+- P1 #11: Supports per-temperature tunable materials (tunables_by_temp, e.g. 25C->EMC, 250C->negative-CTE).
+- P1 #12: Full baseline verification checks Tref, Density, E(T), nu(T), AND Secant CTE(T).
+- RESTORE: clean_saved = bool(restore_ok and save_ok and verify_ok); mismatch marks RESTORE_MISMATCH.
+- P2 #14: Exceeding RoundInvalidated retry cap returns explicit ABORTED_TOO_MANY_INTERRUPTS (never bare raise / INFEASIBLE).
+- CAL -> _calib_state_merge (full temps list) -> VERIFY -> DOE gate -> RESTORE (exact verified order).
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import json
+import os
+import shutil
+import sys
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+import contract as C
+import interrupt_ledger as IL
+import metrics_atoms as M
+import orchestrator as O
+
+MAX_ROUND_RETRIES = 2
+
+
+class RoundInvalidated(RuntimeError):
+    """Raised when a math-affecting interrupt arrives during an in-flight round."""
+
+    def __init__(self, message: str, scopes: List[str], legs: Optional[List[str]] = None) -> None:
+        super().__init__(message)
+        self.scopes = list(scopes)
+        self.legs = list(legs or [])
+
+
+class LicenseBlockedError(RuntimeError):
+    """Raised on BLOCKED_LICENSE (must not consume budget or retry)."""
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def _write_json(path: str, payload: Any) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def _read_json(path: str) -> Dict[str, Any]:
+    if not os.path.isfile(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def evaluate_round_verdict(residuals_by_leg: Dict[str, Optional[float]], tol_um: float) -> str:
+    """
+    Fail-closed L-infinity verdict over calibration legs.
+    Empty residuals or any None => PENDING_MEASUREMENT_CONTRACT (never vacuous CONVERGED).
+    """
+    if not residuals_by_leg:
+        return "PENDING_MEASUREMENT_CONTRACT"
+    vals = [v for v in residuals_by_leg.values() if v is not None]
+    if len(vals) < len(residuals_by_leg):
+        return "PENDING_MEASUREMENT_CONTRACT"
+    if all(abs(v) <= tol_um for v in vals):
+        return "CONVERGED"
+    if any(v > tol_um for v in vals) and any(v < -tol_um for v in vals):
+        return "INFEASIBLE_OPPOSITE_SIGN"
+    # Unified residual = sim - meas:
+    # all > 0 => sim too high (need adjustment to lower warpage); all < 0 => sim too low.
+    return "ITERATING_SIM_HIGH" if all(v > 0 for v in vals) else "ITERATING_SIM_LOW"
+
+
+def merge_calib_state(
+    direct_dir: str,
+    temp_updates: Dict[str, Dict[str, Any]],
+    full_temps_c: List[float],
+) -> Dict[str, Any]:
+    """
+    Merge per-temperature calibration verdicts without clobbering sibling temperatures.
+    converged_all is ALWAYS judged over the FULL profile temperature list (fail-closed).
+    """
+    state_path = os.path.join(direct_dir, "calib_state.json")
+    old = _read_json(state_path)
+    merged_temps = dict(old.get("temps") or {})
+    merged_temps.update(temp_updates)
+    converged_all = bool(full_temps_c) and all(
+        (merged_temps.get(f"{float(t):g}") or {}).get("verdict") == "CONVERGED"
+        for t in full_temps_c
+    )
+    out = dict(old)
+    out["temps"] = merged_temps
+    out["all_temps_c"] = [float(t) for t in full_temps_c]
+    out["converged_all"] = converged_all
+    out["updated_at"] = _utc_now()
+    _write_json(state_path, out)
+    return out
+
+
+def _write_iteration_plan_csv(csv_path: str, rows: List[Dict[str, Any]]) -> None:
+    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+    fieldnames = [
+        "temp_c",
+        "round",
+        "material",
+        "cal_leg",
+        "cte_ppm",
+        "status",
+        "verdict",
+        "sim_uz_range_um",
+        "residual_um",
+        "resume_key",
+        "started_at",
+        "finished_at",
+        "run_dir",
+        "note",
+    ]
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({k: r.get(k, "") for k in fieldnames})
+
+
+def _consume_interrupts_for_round(
+    direct_dir: str,
+    cursor_holder: Dict[str, int],
+    in_flight: bool,
+) -> None:
+    new_entries = IL.read_interrupts_since(direct_dir, cursor_holder["seq"])
+    if not new_entries:
+        return
+    cursor_holder["seq"] = max(int(e.get("seq", 0)) for e in new_entries)
+    scopes = IL.summarize_invalidation_scopes(new_entries)
+    if in_flight and scopes:
+        affected_legs = [
+            str(e["target"]["leg"])
+            for e in new_entries
+            if e.get("is_math_write") and (e.get("target") or {}).get("leg")
+        ]
+        raise RoundInvalidated(
+            f"Math-affecting interrupt(s) received in flight: scopes={scopes}",
+            scopes=scopes,
+            legs=affected_legs,
+        )
+
+
+def _apply_invalidation_to_prepped_legs(
+    prepped_legs: Set[str],
+    scopes: List[str],
+    affected_legs: List[str],
+    all_active_legs: List[str],
+) -> List[str]:
+    """Review P0 #3B: remove affected legs from prepped_legs when scope includes 'mesh' or 'prep'."""
+    if not any(sc in ("mesh", "prep") for sc in scopes):
+        return []
+    targets = affected_legs if affected_legs else all_active_legs
+    cleared: List[str] = []
+    for lg in targets:
+        if lg in prepped_legs:
+            prepped_legs.discard(lg)
+            cleared.append(lg)
+    return cleared
+
+
+def run_direct_study(
+    project_dir: str,
+    direct_cfg: Dict[str, Any],
+    solve_fn: Callable[[str, float, str, float, int, bool, str], Dict[str, Any]],
+    ed_set_cte_fn: Callable[[str, float, float], Dict[str, Any]],
+    ed_snapshot_fn: Callable[[str], Dict[str, Any]],
+    save_project_fn: Callable[[], Dict[str, Any]],
+    force_doe: bool = False,
+) -> Dict[str, Any]:
+    """
+    Execute full direct calibration lifecycle:
+      PREFLIGHT & EVIDENCE -> FULL BASELINE CHECK -> CAL (per-temp independent) ->
+      MERGE CALIB_STATE -> VERIFY -> DOE (gated) -> RESTORE BASELINE & SAVE (clean_saved requires verify_ok).
+
+    solve_fn(leg, temp_c, material, cte_ppm, rnd, prep_needed, out_dir) -> {'uz_range_um': float, 'status': 'PASS', ...}
+    """
+    direct_dir = os.path.join(project_dir, "03_runs", "direct")
+    solves_dir = os.path.join(direct_dir, "solves")
+    os.makedirs(solves_dir, exist_ok=True)
+
+    # 1. Anti-circular evidence check
+    ev_ok, ev_verdict, ev_status = C.evidence_check(direct_cfg.get("measured_source"))
+    if not ev_ok:
+        res = {"overall": "BLOCKED_EVIDENCE_MISSING", "evidence_status": ev_status, "evidence_verdict": ev_verdict}
+        _write_json(os.path.join(direct_dir, "summary.json"), res)
+        return res
+
+    temps_c: List[float] = [float(t) for t in direct_cfg["temps_c"]]
+    tol_um: float = float(direct_cfg.get("tol_um", 1.0))
+    tref_c: float = float(direct_cfg.get("tref_c", 175.0))
+    cal_legs: List[str] = list(direct_cfg.get("cal_legs") or [])
+    verify_legs: List[str] = list(direct_cfg.get("verify_legs") or [])
+    doe_legs: List[str] = list(direct_cfg.get("doe_legs") or [])
+    tunables_by_temp: Dict[str, str] = {str(k): str(v) for k, v in (direct_cfg.get("tunables_by_temp") or {}).items()}
+    rounds_plan_ppm: Dict[str, List[float]] = {
+        str(k): [float(x) for x in vals] for k, vals in (direct_cfg.get("rounds_plan_ppm") or {}).items()
+    }
+    baseline_cte_ppm: Dict[str, float] = {str(k): float(v) for k, v in (direct_cfg.get("baseline_cte_ppm") or {}).items()}
+    measured_uz: Dict[str, Dict[str, float]] = direct_cfg.get("measured_uz_range_um") or {}
+
+    # 2. Full baseline verification (Tref, E(T), nu(T), Density, Secant CTE(T) -> Review P1 #12)
+    baseline_snaps = direct_cfg.get("baseline_snapshots") or {}
+    baseline_mismatches: Dict[str, List[str]] = {}
+    for mat_name, exp_snap in baseline_snaps.items():
+        act_snap = ed_snapshot_fn(mat_name)
+        mm = C.compare_material_snapshots(exp_snap, act_snap)
+        if mm:
+            baseline_mismatches[mat_name] = mm
+    _write_json(os.path.join(direct_dir, "baseline_check.json"), {"mismatches": baseline_mismatches, "ok": not baseline_mismatches})
+    if baseline_mismatches:
+        return {"overall": "BASELINE_MISMATCH", "baseline_mismatches": baseline_mismatches}
+
+    resume_path = os.path.join(direct_dir, "resume_state.json")
+    resume_state = _read_json(resume_path)
+    done_solves: Dict[str, Dict[str, Any]] = dict(resume_state.get("solves") or {})
+    prepped_legs: Set[str] = set(resume_state.get("prepped_legs") or [])
+    cursor_holder = {"seq": int(resume_state.get("interrupt_cursor", 0))}
+
+    plan_csv_rows: List[Dict[str, Any]] = []
+    temp_results: Dict[str, Dict[str, Any]] = {}
+    final_cte_ppm: Dict[str, float] = dict(baseline_cte_ppm)
+    aborted_reason: Optional[str] = None
+    doe_rows: List[Dict[str, Any]] = []
+    doe_state = "NOT_RUN"
+
+    try:
+        # 3. STAGE A: Calibration (per-temperature independent)
+        for temp in temps_c:
+            t_key = f"{temp:g}"
+            mat_name = tunables_by_temp.get(t_key, str(direct_cfg.get("default_material", "EMC_A01")))
+            cand_ctes = rounds_plan_ppm.get(t_key) or [baseline_cte_ppm.get(t_key, 15.0)]
+            best_verdict = "PENDING_MEASUREMENT_CONTRACT"
+
+            for rnd, cte_ppm in enumerate(cand_ctes, 1):
+                M.validate_cte_ppm_input(cte_ppm)
+                ed_set_cte_fn(mat_name, temp, cte_ppm)
+                final_cte_ppm[t_key] = cte_ppm
+
+                retries = 0
+                round_residuals: Dict[str, Optional[float]] = {}
+                while True:
+                    try:
+                        for leg in cal_legs:
+                            rkey = C.make_solve_resume_key(leg, temp, rnd, mat_name, cte_ppm, tref_c)
+                            out_dir = os.path.join(solves_dir, rkey)
+                            if rkey in done_solves:
+                                sim_res = done_solves[rkey]
+                            else:
+                                # Unified budget gate (Review P1 #6)
+                                allowed, b_state = O.consume_budget(project_dir, 1)
+                                if not allowed:
+                                    aborted_reason = "BUDGET_EXHAUSTED"
+                                    _write_json(os.path.join(direct_dir, "budget_exhausted.json"), b_state)
+                                    raise StopIteration("BUDGET_EXHAUSTED")
+                                prep_needed = leg not in prepped_legs
+                                sim_res = solve_fn(leg, temp, mat_name, cte_ppm, rnd, prep_needed, out_dir)
+                                if prep_needed:
+                                    prepped_legs.add(leg)
+                                done_solves[rkey] = sim_res
+                                # Check interrupts immediately after each leg solve
+                                _consume_interrupts_for_round(direct_dir, cursor_holder, in_flight=True)
+
+                            sim_uz = float(sim_res["uz_range_um"])
+                            meas_uz = (measured_uz.get(t_key) or {}).get(leg)
+                            res_um = C.compute_residual_um(sim_uz, meas_uz) if meas_uz is not None else None
+                            round_residuals[leg] = res_um
+                            plan_csv_rows.append({
+                                "temp_c": temp,
+                                "round": rnd,
+                                "material": mat_name,
+                                "cal_leg": leg,
+                                "cte_ppm": cte_ppm,
+                                "status": "DONE",
+                                "verdict": "",
+                                "sim_uz_range_um": sim_uz,
+                                "residual_um": res_um if res_um is not None else "",
+                                "resume_key": rkey,
+                                "started_at": _utc_now(),
+                                "finished_at": _utc_now(),
+                                "run_dir": out_dir,
+                                "note": "",
+                            })
+                        break
+                    except RoundInvalidated as inv:
+                        retries += 1
+                        # Review P0 #3B: clear _prepped_legs when scope includes mesh or prep!
+                        _apply_invalidation_to_prepped_legs(prepped_legs, inv.scopes, inv.legs, cal_legs)
+                        for leg in cal_legs:
+                            rk = C.make_solve_resume_key(leg, temp, rnd, mat_name, cte_ppm, tref_c)
+                            done_solves.pop(rk, None)
+                            bad_dir = os.path.join(solves_dir, rk)
+                            if os.path.exists(bad_dir):
+                                shutil.move(bad_dir, bad_dir + f"_invalidated_{retries}")
+                        if retries > MAX_ROUND_RETRIES:
+                            # Review P2 #14: explicit abort status, never bare exception / INFEASIBLE
+                            aborted_reason = "ABORTED_TOO_MANY_INTERRUPTS"
+                            raise StopIteration("ABORTED_TOO_MANY_INTERRUPTS")
+                        ed_set_cte_fn(mat_name, temp, cte_ppm)
+
+                best_verdict = evaluate_round_verdict(round_residuals, tol_um)
+                for row in plan_csv_rows[-len(cal_legs):]:
+                    row["verdict"] = best_verdict
+                if best_verdict in ("CONVERGED", "INFEASIBLE_OPPOSITE_SIGN"):
+                    break
+
+            temp_results[t_key] = {
+                "material": mat_name,
+                "final_cte_ppm": final_cte_ppm[t_key],
+                "verdict": best_verdict,
+                "residuals_um": round_residuals,
+            }
+
+        # Merge across FULL profile temperature list
+        cal_state = merge_calib_state(direct_dir, temp_results, temps_c)
+
+        # 4. STAGE B2: Independent verification legs (if declared)
+        verify_ok = True
+        verify_records: List[Dict[str, Any]] = []
+        for temp in temps_c:
+            t_key = f"{temp:g}"
+            mat_name = tunables_by_temp.get(t_key, str(direct_cfg.get("default_material", "EMC_A01")))
+            cte_ppm = final_cte_ppm[t_key]
+            ed_set_cte_fn(mat_name, temp, cte_ppm)
+            for leg in verify_legs:
+                rkey = C.make_solve_resume_key(leg, temp, 0, mat_name, cte_ppm, tref_c)
+                if rkey in done_solves:
+                    sim_res = done_solves[rkey]
+                else:
+                    allowed, _ = O.consume_budget(project_dir, 1)
+                    if not allowed:
+                        aborted_reason = "BUDGET_EXHAUSTED"
+                        raise StopIteration("BUDGET_EXHAUSTED")
+                    sim_res = solve_fn(leg, temp, mat_name, cte_ppm, 0, leg not in prepped_legs, os.path.join(solves_dir, rkey))
+                    prepped_legs.add(leg)
+                    done_solves[rkey] = sim_res
+                meas_uz = (measured_uz.get(t_key) or {}).get(leg)
+                res_um = C.compute_residual_um(float(sim_res["uz_range_um"]), meas_uz) if meas_uz is not None else None
+                passed = (res_um is not None) and (abs(res_um) <= tol_um)
+                if not passed:
+                    verify_ok = False
+                verify_records.append({"leg": leg, "temp_c": temp, "residual_um": res_um, "passed": passed})
+
+        # 5. STAGE C: Gated DOE execution (BEFORE restore!)
+        cal_converged = cal_state["converged_all"] is True
+        if doe_legs:
+            if not (cal_converged and verify_ok) and not force_doe:
+                doe_state = "BLOCKED"
+                _write_json(
+                    os.path.join(direct_dir, "blocked_doe.json"),
+                    {"reason": "CAL_OR_VERIFY_NOT_CONVERGED", "converged_all": cal_converged, "verify_ok": verify_ok},
+                )
+            else:
+                if cal_converged and verify_ok:
+                    doe_state = "FINAL"
+                    cal_group = "CALIBRATED"
+                elif cal_converged and not verify_ok:
+                    doe_state = "FORCED_BY_USER(VERIFY_FAIL)"
+                    cal_group = "FORCED_BY_USER"
+                else:
+                    doe_state = "FORCED_BY_USER"
+                    cal_group = "FORCED_BY_USER"
+
+                for temp in temps_c:
+                    t_key = f"{temp:g}"
+                    mat_name = tunables_by_temp.get(t_key, str(direct_cfg.get("default_material", "EMC_A01")))
+                    cte_ppm = final_cte_ppm[t_key]
+                    ed_set_cte_fn(mat_name, temp, cte_ppm)
+                    for leg in doe_legs:
+                        rkey = C.make_solve_resume_key(leg, temp, 0, mat_name, cte_ppm, tref_c)
+                        if rkey in done_solves:
+                            sim_res = done_solves[rkey]
+                        else:
+                            allowed, _ = O.consume_budget(project_dir, 1)
+                            if not allowed:
+                                aborted_reason = "BUDGET_EXHAUSTED"
+                                raise StopIteration("BUDGET_EXHAUSTED")
+                            sim_res = solve_fn(leg, temp, mat_name, cte_ppm, 0, leg not in prepped_legs, os.path.join(solves_dir, rkey))
+                            prepped_legs.add(leg)
+                            done_solves[rkey] = sim_res
+                        doe_rows.append({
+                            "leg": leg,
+                            "temp_c": temp,
+                            "uz_range_um": float(sim_res["uz_range_um"]),
+                            "signed_bow_um": sim_res.get("signed_bow_um"),
+                            "calibration_group": cal_group,
+                            "forced": bool(doe_state != "FINAL"),
+                        })
+
+        overall = "PASS" if (cal_converged and verify_ok) else ("FORCED_COMPLETE" if doe_state.startswith("FORCED") else "NOT_CONVERGED")
+
+    except LicenseBlockedError:
+        aborted_reason = "BLOCKED_LICENSE"
+        overall = "BLOCKED_LICENSE"
+    except StopIteration as stop:
+        overall = str(stop)
+        aborted_reason = str(stop)
+
+    # 6. RESTORE baseline CTE AFTER DOE, save, and verify readback (clean_saved MUST include verify_ok!)
+    restore_ok = True
+    for t_key, b_cte in baseline_cte_ppm.items():
+        mat_name = tunables_by_temp.get(t_key, str(direct_cfg.get("default_material", "EMC_A01")))
+        try:
+            ed_set_cte_fn(mat_name, float(t_key), b_cte)
+        except Exception:
+            restore_ok = False
+
+    sv_res = save_project_fn()
+    save_ok = bool(sv_res.get("saved")) if isinstance(sv_res, dict) else bool(sv_res)
+
+    restore_mismatches: Dict[str, List[str]] = {}
+    for mat_name, exp_snap in baseline_snaps.items():
+        act_snap = ed_snapshot_fn(mat_name)
+        mm = C.compare_material_snapshots(exp_snap, act_snap)
+        if mm:
+            restore_mismatches[mat_name] = mm
+    verify_ok_restore = len(restore_mismatches) == 0
+    clean_saved = bool(restore_ok and save_ok and verify_ok_restore)
+
+    _write_json(
+        os.path.join(direct_dir, "restore_check.json"),
+        {
+            "restore_ok": restore_ok,
+            "save_ok": save_ok,
+            "verify_ok": verify_ok_restore,
+            "clean_saved": clean_saved,
+            "mismatches": restore_mismatches,
+            "status": "OK" if clean_saved else "RESTORE_MISMATCH",
+        },
+    )
+
+    _write_json(
+        resume_path,
+        {
+            "solves": done_solves,
+            "prepped_legs": sorted(list(prepped_legs)),
+            "interrupt_cursor": cursor_holder["seq"],
+        },
+    )
+    _write_iteration_plan_csv(os.path.join(direct_dir, "iteration_plan.csv"), plan_csv_rows)
+
+    summary = {
+        "overall": overall if clean_saved else "RESTORE_MISMATCH",
+        "aborted_reason": aborted_reason,
+        "residual_convention": "sim_um - measured_um",
+        "clean_saved": clean_saved,
+        "restore_status": "OK" if clean_saved else "RESTORE_MISMATCH",
+        "prepped_legs": sorted(list(prepped_legs)),
+        "doe_state": doe_state,
+        "doe_rows": doe_rows,
+        "temps": temp_results,
+        "measured_source": direct_cfg.get("measured_source"),
+    }
+    _write_json(os.path.join(direct_dir, "summary.json"), summary)
+    return summary
+
+
+def _self_test() -> int:
+    assert evaluate_round_verdict({}, 1.0) == "PENDING_MEASUREMENT_CONTRACT"
+    assert evaluate_round_verdict({"leg20": 0.4}, 1.0) == "CONVERGED"
+    assert evaluate_round_verdict({"leg20": 2.0, "leg21": -2.0}, 1.0) == "INFEASIBLE_OPPOSITE_SIGN"
+    print("[PASS] calib_direct self-test")
+    return 0
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv or "self-test" in sys.argv:
+        sys.exit(_self_test())
