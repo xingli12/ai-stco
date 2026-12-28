@@ -31,6 +31,23 @@ Orchestrates multi-leg package warpage studies (`CAL → merge → VERIFY → ga
 | `Q3` | All profile temps `CONVERGED` + independent verify leg `PASS` + verified `measured_source` |
 | `Q4` | `Q3` + mesh-independence study + hysteresis correlation (still requires human sign-off) |
 
+## Secondary Calibration (Quadratic Fit & Diagnosis Card) & Gated DOE
+
+1. **Secondary Calibration / Sensitivity Fit (`scripts/calibration_fit.py`):**
+   - `2` rounds → linear sensitivity fit (`slope_um_per_ppm`, `R²`, feasible interval `[lo, hi]` for `|sim - meas| <= tol_um`, suggested next CTE).
+   - `3+` distinct rounds → **quadratic response fit** (`uz(cte) = a·cte² + b·cte + c`), picking the root closest to the last tested CTE.
+   - Zero-sensitivity guard: if `|slope| <= 1e-9`, flags `INFEASIBLE` and explicitly checks whether **WB-side `model_comp.Refresh()` (`sync_and_open_mechanical`)** was called after `ed_set_cte_point()` (mandatory when reusing an open Mechanical 2020 R2 window!).
+   - Renders `diagnosis_card.txt` via `render_diagnosis_card()`. Script only suggests; human approves (`PASS ≠ engineering_approval`).
+
+2. **Gated DOE Batch Comparison (`calib_direct.py` Stage C + `report.py`):**
+   - Runs **BEFORE** `RESTORE` baseline CTE, strictly gated by `converged_all == True and verify_ok == True`.
+   - Blocked by default when uncalibrated (`blocked_doe.json`, state `BLOCKED`). Explicit `force_doe=True` overrides with `FORCED_BY_USER` / `FORCED_BY_USER(VERIFY_FAIL)`.
+   - Reports split both temperatures side-by-side (never weighted) and physically isolate `CALIBRATED`, `FORCED_BY_USER`, and `UNCALIBRATED` ranking tables.
+
+## Live Ansys 2020 R2 Gotcha (Verified 2026-12-29)
+
+- When reusing an already-open Mechanical 2020 R2 window across calibration rounds, **`ed_set_cte_point()` MUST be followed by WB-side `sync_and_open_mechanical()` (`model_comp.Refresh()`)** before the next solve—otherwise Mechanical silently reuses stale cached material properties from memory (never call Mechanical's broken `RefreshMaterials()`).
+
 ## Maintenance
 
 Run `python skills/warpage-study/scripts/sync_install.py` after any edit.

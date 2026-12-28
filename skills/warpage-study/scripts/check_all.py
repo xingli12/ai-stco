@@ -15,6 +15,7 @@ SELF_TESTS: List[Tuple[str, List[str]]] = [
     ("contract.py", ["--self-test"]),
     ("guard.py", ["--self-test"]),
     ("orchestrator.py", ["--self-test"]),
+    ("calibration_fit.py", ["--self-test"]),
     ("calib_direct.py", ["--self-test"]),
     ("statement.py", ["--self-test"]),
     ("report.py", ["--self-test"]),
