@@ -1,0 +1,94 @@
+{
+  "overall": "PASS",
+  "residual_convention": "sim_um - measured_um",
+  "clean_saved": true,
+  "restore_status": "OK",
+  "doe_state": "FINAL",
+  "temps": {
+    "25": {
+      "material": "EMC_A01",
+      "final_cte_ppm": 11.7289,
+      "verdict": "CONVERGED",
+      "history": [
+        [
+          15.5,
+          62.3492
+        ],
+        [
+          9.0,
+          2.8709
+        ],
+        [
+          11.5713,
+          24.9848
+        ],
+        [
+          11.7289,
+          26.4837
+        ]
+      ]
+    },
+    "250": {
+      "material": "EMC_A01",
+      "final_cte_ppm": 39.2168,
+      "verdict": "CONVERGED",
+      "history": [
+        [
+          42.0,
+          21.1835
+        ],
+        [
+          36.0,
+          12.1649
+        ],
+        [
+          39.2168,
+          16.7775
+        ]
+      ]
+    }
+  },
+  "doe_rows": [
+    {
+      "leg": "Core-A",
+      "temp_c": 25.0,
+      "uz_range_um": 26.4837,
+      "signed_bow_um": -23.4712,
+      "mesh_nodes": 3339,
+      "calibration_group": "CALIBRATED",
+      "forced": false
+    },
+    {
+      "leg": "Core-B",
+      "temp_c": 25.0,
+      "uz_range_um": 20.708,
+      "signed_bow_um": -19.4572,
+      "mesh_nodes": 3339,
+      "calibration_group": "CALIBRATED",
+      "forced": false
+    },
+    {
+      "leg": "Core-A",
+      "temp_c": 250.0,
+      "uz_range_um": 16.7775,
+      "signed_bow_um": 8.0798,
+      "mesh_nodes": 3339,
+      "calibration_group": "CALIBRATED",
+      "forced": false
+    },
+    {
+      "leg": "Core-B",
+      "temp_c": 250.0,
+      "uz_range_um": 10.99,
+      "signed_bow_um": 0.3848,
+      "mesh_nodes": 3339,
+      "calibration_group": "CALIBRATED",
+      "forced": false
+    }
+  ],
+  "diagnosis_cards": {
+    "25": "【二次标定诊断卡 | T=25℃】状态：PASS\n末轮残差（sim - meas）：0.0837 μm（容差 ±1.0 μm）\n拟合模型：none (R²=N/A) | 线性灵敏度：N/A μm/(ppm/℃)\n可行区间：None ppm/℃\n→ 建议下一轮 CTE：11.7289 ppm/℃（脚本仅给建议，不自动批准）\n",
+    "250": "【二次标定诊断卡 | T=250℃】状态：PASS\n末轮残差（sim - meas）：-0.2225 μm（容差 ±1.0 μm）\n拟合模型：none (R²=N/A) | 线性灵敏度：N/A μm/(ppm/℃)\n可行区间：None ppm/℃\n→ 建议下一轮 CTE：39.2168 ppm/℃（脚本仅给建议，不自动批准）\n"
+  },
+  "measured_source": "CAD&Graphics 2012 Hanamicro A-01 Shadow Moire Table 5 (29-sample mean: 25C=26.4um, 250C=17.0um)"
+}

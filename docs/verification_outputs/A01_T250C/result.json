@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "case_id": "A01_CoreA_T250C",
+  "system_name": "SYS",
+  "status": "PASS",
+  "source": "real_solve",
+  "tref_c": 175.0,
+  "temp_c": 250.0,
+  "measure_surface": "bottom",
+  "uz_max_um": 1.2161,
+  "uz_min_um": -15.3512,
+  "uz_range_um": 16.5673,
+  "signed_bow_um": 8.4024,
+  "best_fit_plane_range_um": 13.5972,
+  "best_fit_plane_rms_um": 1.9205,
+  "diagnostic_all_bodies": {
+    "dd_all_uz_max_um": 2.7741,
+    "dd_all_uz_min_um": -15.3512,
+    "dd_all_uz_range_um": 18.1253
+  },
+  "mesh_fingerprint": {
+    "nodes": 4000,
+    "elements": 963
+  },
+  "material_audit": {
+    "verdict": "VERIFIED",
+    "status": "PASS"
+  },
+  "health_check": {
+    "verdict": "HEALTHY",
+    "status": "PASS",
+    "thermal_condition_count": 1,
+    "reaction_force_z_n": 0.0,
+    "warnings": []
+  },
+  "visual_artifacts": {
+    "html_3d": "f:\\workspace\\ai-stco\\.workbuddy-ai\\tmp\\a01_3d_live_demo\\A01_CoreA_T250C\\warpage_3d.html",
+    "vtu_3d": "f:\\workspace\\ai-stco\\.workbuddy-ai\\tmp\\a01_3d_live_demo\\A01_CoreA_T250C\\warpage_3d.vtu",
+    "mesh_3d_json": "f:\\workspace\\ai-stco\\.workbuddy-ai\\tmp\\a01_3d_live_demo\\A01_CoreA_T250C\\warpage_mesh_3d.json",
+    "png_views": {
+      "top": "f:\\workspace\\ai-stco\\.workbuddy-ai\\tmp\\a01_3d_live_demo\\A01_CoreA_T250C\\views\\contour_top.png",
+      "bottom": "f:\\workspace\\ai-stco\\.workbuddy-ai\\tmp\\a01_3d_live_demo\\A01_CoreA_T250C\\views\\contour_bottom.png",
+      "side": "f:\\workspace\\ai-stco\\.workbuddy-ai\\tmp\\a01_3d_live_demo\\A01_CoreA_T250C\\views\\contour_side.png",
+      "iso": "f:\\workspace\\ai-stco\\.workbuddy-ai\\tmp\\a01_3d_live_demo\\A01_CoreA_T250C\\views\\contour_iso.png"
+    }
+  },
+  "unit_warnings": []
+}

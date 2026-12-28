@@ -257,6 +257,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     padding: 6px 10px; border-radius: 6px; font-size: 11.5px; line-height: 1.45;
     box-shadow: 0 4px 12px rgba(0,0,0,0.22); z-index: 20;
   }
+  #triadCanvas {
+    position: fixed; right: 20px; bottom: 52px;
+    width: 116px; height: 116px;
+    pointer-events: none;
+    z-index: 10;
+  }
   h1 { font-size: 13.5px; font-weight: 700; margin-bottom: 4px; color: #0369a1; }
   .meta-line { font-size: 11.5px; color: var(--muted); margin-bottom: 2px; }
   .kpi-grid {
@@ -359,6 +365,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <input type="checkbox" id="discreteBands" onchange="updateLegend();requestRender()" checked />
       <span>Ansys 9 段离散等值色带</span>
     </label>
+    <label class="chk-row">
+      <input type="checkbox" id="axesToggle" onchange="requestRender()" checked />
+      <span>显示 X/Y/Z 坐标轴参考 (Origin Axes)</span>
+    </label>
   </div>
 
   <div class="ctrl-group">
@@ -371,6 +381,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<canvas id="triadCanvas" width="232" height="232"></canvas>
 <div id="helpBar" class="hud-card">
   鼠标左键拖拽：3D 旋转 (Orbit) &nbsp;|&nbsp; 滚轮：缩放 (Zoom) &nbsp;|&nbsp; 右键 / Shift+左键：平移 (Pan) &nbsp;|&nbsp; 悬停模型：探针读数
 </div>
@@ -453,6 +464,18 @@ const FS_SRC = `
       gl_FragColor = vec4(0.12, 0.16, 0.22, 0.55);
       return;
     }
+    if (uIsWire == 2) {
+      gl_FragColor = vec4(0.88, 0.15, 0.15, 0.95);
+      return;
+    }
+    if (uIsWire == 3) {
+      gl_FragColor = vec4(0.10, 0.65, 0.25, 0.95);
+      return;
+    }
+    if (uIsWire == 4) {
+      gl_FragColor = vec4(0.10, 0.40, 0.92, 0.95);
+      return;
+    }
     float span = max(uMaxUz - uMinUz, 1e-6);
     float t = (vUz - uMinUz) / span;
     vec3 baseCol = mapContour(t);
@@ -493,6 +516,7 @@ const loc = {
 
 let bodyVisible = (MESH_DATA.bodies || ["Substrate", "Die", "EMC"]).map(() => true);
 let drawGroups = []; // {isEmc, triBuf, wireBuf, triCount, wireCount}
+let originAxesBuf = null;
 let activeProbeNodes = []; // [{x, y, z, dx, dy, dz, uz, id, body}]
 let curMinUz = META_DATA.uz_min_um || 0;
 let curMaxUz = META_DATA.uz_max_um || 1;
@@ -650,6 +674,19 @@ function rebuildBuffers() {
     curMinUz = minUz;
     curMaxUz = maxUz;
   }
+
+  // Build 3D origin reference axes (X, Y, Z) scaled to package size
+  if (originAxesBuf) gl.deleteBuffer(originAxesBuf);
+  const axLen = Math.max(bboxRadius * 0.95, 2.0);
+  const axZLen = Math.max(bboxRadius * 0.55, 1.5);
+  const axVerts = new Float32Array([
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0,  axLen, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0,  0, axLen, 0, 0, 0, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0,  0, 0, axZLen, 0, 0, 0, 0, 0, 1, 0
+  ]);
+  originAxesBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, originAxesBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, axVerts, gl.STATIC_DRAW);
 
   bodies.forEach((bName, idx) => {
     const tData = new Float32Array(perBodyTris[idx]);
@@ -851,6 +888,87 @@ function render() {
     }
     gl.depthMask(true);
   }
+
+  // Pass 3: Optional 3D model-space origin reference axes (X=red, Y=green, Z=blue)
+  const showAxes = document.getElementById("axesToggle").checked;
+  if (showAxes && originAxesBuf) {
+    bindAttribs(originAxesBuf);
+    gl.uniform1f(loc.uScale, 0.0);
+    gl.uniform1i(loc.uIsWire, 2); gl.drawArrays(gl.LINES, 0, 2);
+    gl.uniform1i(loc.uIsWire, 3); gl.drawArrays(gl.LINES, 2, 2);
+    gl.uniform1i(loc.uIsWire, 4); gl.drawArrays(gl.LINES, 4, 2);
+    gl.uniform1f(loc.uScale, deformScale);
+  }
+
+  // Pass 4: Synchronized corner XYZ orientation triad (like Ansys Mechanical)
+  drawCornerTriad(right, up, dir);
+}
+
+function drawCornerTriad(right, up, viewDir) {
+  const tc = document.getElementById("triadCanvas");
+  if (!tc) return;
+  const ctx = tc.getContext("2d");
+  const W = tc.width, H = tc.height;
+  ctx.clearRect(0, 0, W, H);
+  const cx = W * 0.5, cy = H * 0.5, len = 76;
+
+  const axes = [
+    { name: "X", v: [1, 0, 0], col: "#dc2626" },
+    { name: "Y", v: [0, 1, 0], col: "#16a34a" },
+    { name: "Z", v: [0, 0, 1], col: "#2563eb" }
+  ];
+  // Project onto camera basis and depth-sort back-to-front
+  const projected = axes.map(a => {
+    const px = a.v[0]*right[0] + a.v[1]*right[1] + a.v[2]*right[2];
+    const py = a.v[0]*up[0] + a.v[1]*up[1] + a.v[2]*up[2];
+    const pz = a.v[0]*viewDir[0] + a.v[1]*viewDir[1] + a.v[2]*viewDir[2];
+    return { name: a.name, col: a.col, ex: cx + px * len, ey: cy - py * len, depth: pz };
+  }).sort((a, b) => a.depth - b.depth);
+
+  // Subtle translucent backing disc
+  ctx.beginPath();
+  ctx.arc(cx, cy, 98, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(255,255,255,0.62)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(148,163,184,0.45)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.lineCap = "round";
+  ctx.font = "bold 24px Consolas, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  for (const a of projected) {
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(a.ex, a.ey);
+    ctx.strokeStyle = a.col;
+    ctx.lineWidth = 5;
+    ctx.stroke();
+
+    // Arrow head
+    const ang = Math.atan2(a.ey - cy, a.ex - cx);
+    ctx.beginPath();
+    ctx.moveTo(a.ex, a.ey);
+    ctx.lineTo(a.ex - 13 * Math.cos(ang - 0.45), a.ey - 13 * Math.sin(ang - 0.45));
+    ctx.lineTo(a.ex - 13 * Math.cos(ang + 0.45), a.ey - 13 * Math.sin(ang + 0.45));
+    ctx.closePath();
+    ctx.fillStyle = a.col;
+    ctx.fill();
+
+    // Axis label offset beyond arrow tip
+    const lx = cx + (a.ex - cx) * 1.24;
+    const ly = cy + (a.ey - cy) * 1.24;
+    ctx.fillStyle = a.col;
+    ctx.fillText(a.name, lx, ly);
+  }
+
+  // Origin dot
+  ctx.beginPath();
+  ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+  ctx.fillStyle = "#334155";
+  ctx.fill();
 }
 
 // Mouse interaction: Orbit / Pan / Zoom + Hover Node Probe

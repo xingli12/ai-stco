@@ -1,0 +1,11 @@
+{
+  "slot_ok": true,
+  "slot": "ed_materials",
+  "materials_synced": 3,
+  "sync": {
+    "system_name": "SYS",
+    "current_model_state": "Unknown",
+    "mechanical_gui": "Open (Interactive=True)",
+    "previous_model_state": "Unknown"
+  }
+}

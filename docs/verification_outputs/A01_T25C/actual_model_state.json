@@ -1,0 +1,31 @@
+{
+  "mode": "real_solve",
+  "system_name": "SYS",
+  "tref_c": 175.0,
+  "temp_c": 25.0,
+  "material_audit_verdict": "VERIFIED",
+  "material_audit_status": "PASS",
+  "material_records": [
+    {
+      "actual": "EMC_A01",
+      "expected": "EMC_A01",
+      "body": "Comp_EMC\\EMC",
+      "state": "MATCH"
+    },
+    {
+      "actual": "SI_DIE",
+      "expected": "SI_DIE",
+      "body": "Comp_Die\\Die",
+      "state": "MATCH"
+    },
+    {
+      "actual": "SUB_CORE_A",
+      "expected": "SUB_CORE_A",
+      "body": "Comp_Substrate\\Substrate",
+      "state": "MATCH"
+    }
+  ],
+  "thermal_condition_count": 1,
+  "mesh_nodes": 4000,
+  "mesh_elements": 963
+}

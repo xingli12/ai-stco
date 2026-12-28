@@ -1,0 +1,53 @@
+{
+  "overall": "PASS",
+  "bridge_engine": "Ansys Workbench 2020 R2 IronPython Bridge",
+  "geometry": {
+    "share_topology": true,
+    "ok": true,
+    "face_counts": {
+      "NS_BottomSurface": 1,
+      "NS_TopSurface": 1,
+      "NS_SymY": 3,
+      "NS_SymX": 3
+    },
+    "has_die": true,
+    "named_selections": [
+      "NS_SymX",
+      "NS_SymY",
+      "NS_BottomSurface",
+      "NS_TopSurface"
+    ],
+    "dimensions_mm": [
+      5.5,
+      5.75,
+      0.68
+    ],
+    "bodies": [
+      "EMC",
+      "Die",
+      "Substrate"
+    ]
+  },
+  "ed_single_point_verified": true,
+  "round1_T25": {
+    "uz_range_um": 62.3492,
+    "signed_bow_um": -53.042,
+    "dd_all_uz_range_um": 63.6649,
+    "mesh_nodes": 3339,
+    "thermal_condition_count": 1
+  },
+  "round2_T250_mesh_reuse": {
+    "uz_range_um": 21.1835,
+    "signed_bow_um": 11.9961,
+    "dd_all_uz_range_um": 22.9906,
+    "mesh_nodes": 3339,
+    "thermal_condition_count": 1
+  },
+  "chain_ed_links": [
+    {
+      "from": "SYS",
+      "to": "SYS 1"
+    }
+  ],
+  "saved_wbpj": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\ai_stco_live_sp1_1798475242\\project\\subproject1_verified.wbpj"
+}
