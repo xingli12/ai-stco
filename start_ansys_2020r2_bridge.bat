@@ -6,16 +6,27 @@ echo ===========================================================================
 echo   Ansys 2020 R2 人机共建非阻塞通信桥启动器 (Workbench GUI + TCP Bridge)
 echo ============================================================================
 
-REM 优先读取系统自动注册的 AWP_ROOT202 环境变量，否则回退默认安装目录
+REM 按优先级探测 RunWB2.exe：AWP_ROOT202 -> D:\ProgramData\ANSYS Inc\v202 -> C:\Program Files\ANSYS Inc\v202
+set "RUNWB2="
 if defined AWP_ROOT202 (
-    set "RUNWB2=%AWP_ROOT202%\Framework\bin\Win64\RunWB2.exe"
-) else (
-    set "RUNWB2=C:\Program Files\ANSYS Inc\v202\Framework\bin\Win64\RunWB2.exe"
+    if exist "%AWP_ROOT202%\Framework\bin\Win64\RunWB2.exe" (
+        set "RUNWB2=%AWP_ROOT202%\Framework\bin\Win64\RunWB2.exe"
+    )
+)
+if not defined RUNWB2 (
+    if exist "D:\ProgramData\ANSYS Inc\v202\Framework\bin\Win64\RunWB2.exe" (
+        set "RUNWB2=D:\ProgramData\ANSYS Inc\v202\Framework\bin\Win64\RunWB2.exe"
+    )
+)
+if not defined RUNWB2 (
+    if exist "C:\Program Files\ANSYS Inc\v202\Framework\bin\Win64\RunWB2.exe" (
+        set "RUNWB2=C:\Program Files\ANSYS Inc\v202\Framework\bin\Win64\RunWB2.exe"
+    )
 )
 
-if not exist "%RUNWB2%" (
-    echo [错误] 未找到 RunWB2.exe: "%RUNWB2%"
-    echo 请修改本脚本中的 RUNWB2 路径指向你的 Ansys 2020 R2 安装目录。
+if not defined RUNWB2 (
+    echo [错误] 未找到 Ansys 2020 R2 RunWB2.exe。
+    echo 请设置环境变量 AWP_ROOT202 或检查安装路径。
     pause
     exit /b 1
 )

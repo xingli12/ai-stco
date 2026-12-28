@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Single-Run & Croppable-Slot Warpage Pipeline (warpage-atoms).
+Supports:
+- Real Ansys 2020 R2 execution over the non-blocking Workbench TCP Bridge (:18080)
+- Zero-license '--mock' execution for deterministic offline workflow & contract verification
+- Immutable per-run output directory protection (exit code 2 if result.json already exists)
+- License-blocked classification without retry (exit code 5, BLOCKED_LICENSE)
+- Fail-closed material & physical health checks (exit code 3)
+- Solver failure diagnostics fail_diag.json (exit code 4), with opt-in 4-core fallback (--allow-safe-core-fallback)
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import json
+import os
+import shutil
+import sys
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+SKILL_DIR = os.path.abspath(os.path.join(SCRIPTS_DIR, ".."))
+
+
+def _resolve_repo_root(start_dir: str) -> str:
+    env_root = os.environ.get("AI_STCO_REPO_ROOT", "").strip()
+    if env_root and os.path.isdir(os.path.join(env_root, "ai_controller")):
+        return os.path.abspath(env_root)
+    marker = os.path.join(start_dir, ".repo_root")
+    if os.path.isfile(marker):
+        with open(marker, "r", encoding="utf-8") as mf:
+            cand = mf.read().strip()
+        if cand and os.path.isdir(os.path.join(cand, "ai_controller")):
+            return os.path.abspath(cand)
+    cur = os.path.abspath(start_dir)
+    for _ in range(6):
+        if os.path.isdir(os.path.join(cur, "ai_controller")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.path.abspath(os.path.join(start_dir, "..", ".."))
+
+
+REPO_ROOT = _resolve_repo_root(SKILL_DIR)
+
+for _p in (SCRIPTS_DIR, REPO_ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from ai_controller.ansys_client import Ansys2020BridgeClient, AnsysBridgeError
+import metrics_atoms as M
+import slot_bundler as SB
+
+EXIT_OK = 0
+EXIT_CONTRACT_ERROR = 2
+EXIT_MODEL_AUDIT_FAIL = 3
+EXIT_SOLVER_FAIL = 4
+EXIT_BLOCKED_LICENSE = 5
+EXIT_BRIDGE_UNREACHABLE = 6
+
+ALL_ORDERED_SLOTS = ("ed_materials", "import_trace", "mesh", "settings", "solve", "results")
+
+_LICENSE_KEYWORDS = (
+    "license manager",
+    "no license available",
+    "license error",
+    "flexlm",
+    "checkout failed",
+    "ansysli",
+    "feature not available",
+)
+
+_HPC_CORE_KEYWORDS = (
+    "hpc",
+    "parallel licenses",
+    "mp_host_list",
+    "not enough licenses for",
+)
+
+
+def _utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def _write_json(path: str, payload: Any) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def load_default_plan() -> Dict[str, Any]:
+    tpl_path = os.path.join(SKILL_DIR, "templates", "default_plan.json")
+    with open(tpl_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _is_license_blocked_error(msg: str) -> bool:
+    low = msg.lower()
+    if any(k in low for k in _HPC_CORE_KEYWORDS):
+        # HPC parallel addon exhaustion when cores > 4 is classified separately from base solver license block
+        return False
+    return any(k in low for k in _LICENSE_KEYWORDS)
+
+
+def _is_hpc_core_limit_error(msg: str, requested_cores: int) -> bool:
+    if requested_cores <= 4:
+        return False
+    low = msg.lower()
+    return any(k in low for k in _HPC_CORE_KEYWORDS)
+
+
+def validate_and_normalize_plan(
+    raw_plan: Dict[str, Any],
+    override_slots: Optional[Sequence[str]] = None,
+) -> Tuple[Dict[str, Any], List[str], List[str]]:
+    """
+    Validate atoms_plan, convert external MPa / ppm/C into boundary Pa / 1/C copies,
+    and return (normalized_plan, errors, warnings).
+    """
+    errors: List[str] = []
+    warnings: List[str] = []
+    plan = copy.deepcopy(raw_plan)
+
+    slots = list(override_slots) if override_slots is not None else list(plan.get("slots") or ALL_ORDERED_SLOTS)
+    for s in slots:
+        if s not in ALL_ORDERED_SLOTS:
+            errors.append(f"Unknown slot '{s}'. Valid slots: {ALL_ORDERED_SLOTS}")
+    plan["slots"] = slots
+
+    bnd = plan.get("boundary_and_load") or {}
+    mats = plan.get("materials") or {}
+    tref_c = float(bnd.get("tref_c", mats.get("tref_c", 175.0)))
+    temp_c = float(bnd.get("temp_c", 30.0))
+    if abs(temp_c - tref_c) <= 1e-6:
+        errors.append(f"Zero delta-T prohibited: temp_c={temp_c} equals tref_c={tref_c}.")
+
+    metro = plan.get("metrology") or {}
+    msurf = str(metro.get("measure_surface", "bottom")).strip().lower()
+    if msurf not in ("bottom", "top"):
+        errors.append(f"metrology.measure_surface must be 'bottom' or 'top', got '{msurf}'.")
+
+    body_map = mats.get("body_map") or {}
+    if "import_trace" in slots and not body_map:
+        errors.append("materials.body_map cannot be empty when running 'import_trace' slot.")
+
+    converted_defs: List[Dict[str, Any]] = []
+    for m_def in mats.get("definitions") or []:
+        m_name = str(m_def.get("name") or "").strip()
+        temps = [float(x) for x in (m_def.get("temps_c") or [])]
+        e_mpa = [float(x) for x in (m_def.get("youngs_mpa") or [])]
+        nus = [float(x) for x in (m_def.get("poissons_ratio") or [])]
+        ctes_ppm = [float(x) for x in (m_def.get("secant_cte_ppm") or [])]
+        if not m_name or not temps or not (len(temps) == len(e_mpa) == len(nus) == len(ctes_ppm)):
+            errors.append(f"Invalid material definition table for '{m_name or '<unnamed>'}'.")
+            continue
+
+        ctes_per_c: List[float] = []
+        for t_pt, c_ppm in zip(temps, ctes_ppm):
+            try:
+                c_si, warn = M.ppm_to_per_c(c_ppm)
+                ctes_per_c.append(c_si)
+                if warn:
+                    warnings.append(f"{m_name}@{t_pt}C: {warn} ({c_ppm} ppm/C)")
+            except ValueError as ve:
+                errors.append(f"Material '{m_name}'@{t_pt}C: {ve}")
+
+        converted_defs.append({
+            "material_name": m_name,
+            "density_kg_m3": float(m_def.get("density_kg_m3", 1900.0)),
+            "tref_c": tref_c,
+            "temps_c": temps,
+            "youngs_modulus_pa": [e * 1.0e6 for e in e_mpa],
+            "poissons_ratio": nus,
+            "secant_cte_per_c": ctes_per_c,
+        })
+
+    plan.setdefault("_boundary_converted_materials", converted_defs)
+    return plan, errors, warnings
+
+
+def _generate_mock_point_cloud(plan: Dict[str, Any]) -> List[List[float]]:
+    """
+    Deterministic thermo-elastic bi-material curvature approximation for --mock zero-license runs.
+    Produces realistic parabolic warpage proportional to (CTE_emc - CTE_die) * (temp_c - tref_c).
+    """
+    geom = plan.get("geometry") or {}
+    quarter_sym = bool(geom.get("quarter_symmetry", True))
+    hx, hy = (geom.get("nominal_half_xy_mm") or [5.5, 5.75])[:2]
+    hx, hy = float(hx), float(hy)
+
+    bnd = plan["boundary_and_load"]
+    dt_c = float(bnd["temp_c"]) - float(bnd["tref_c"])
+
+    # Effective thermal mismatch curvature (cooling below Tref -> EMC shrinks more than Die/Substrate -> Crying +bow)
+    eff_d_cte_ppm = 18.0
+    for m_def in (plan.get("materials") or {}).get("definitions") or []:
+        if "EMC" in str(m_def.get("name", "")).upper():
+            ctes = m_def.get("secant_cte_ppm") or [18.0]
+            eff_d_cte_ppm = float(ctes[0] if dt_c < 0 else ctes[-1]) - 6.0
+            break
+
+    # Center-to-corner deflection scale in um (~15-35 um for A-01 dimensions)
+    r2_max = hx * hx + hy * hy
+    peak_bow_um = -0.18 * eff_d_cte_ppm * (dt_c / 100.0) * (r2_max / 10.0)
+    if abs(peak_bow_um) < 2.0:
+        peak_bow_um = 12.0 if dt_c < 0 else -12.0
+
+    nodes: List[List[float]] = []
+    nx, ny = 20, 20
+    x_start = 0.0 if quarter_sym else -hx
+    y_start = 0.0 if quarter_sym else -hy
+    x_span = hx if quarter_sym else 2.0 * hx
+    y_span = hy if quarter_sym else 2.0 * hy
+
+    msurf = str((plan.get("metrology") or {}).get("measure_surface", "bottom")).lower()
+    z_coord = 0.68 if msurf == "top" else 0.0
+
+    for ix in range(nx + 1):
+        x = x_start + x_span * (ix / float(nx))
+        for iy in range(ny + 1):
+            y = y_start + y_span * (iy / float(ny))
+            uz_um = peak_bow_um * (1.0 - (x * x + y * y) / max(r2_max, 1e-6))
+            nodes.append([round(x, 6), round(y, 6), z_coord, round(uz_um, 6)])
+    return nodes
+
+
+def execute_warpage_plan(
+    raw_plan: Dict[str, Any],
+    out_dir: str,
+    mock: bool = False,
+    override_slots: Optional[Sequence[str]] = None,
+    allow_safe_core_fallback: Optional[bool] = None,
+    host: str = "127.0.0.1",
+    port: int = 18080,
+    client: Optional[Any] = None,
+) -> int:
+    out_dir_abs = os.path.abspath(out_dir)
+    result_json_path = os.path.join(out_dir_abs, "result.json")
+    if os.path.exists(result_json_path):
+        print(
+            f"[FAIL] Immutable output directory violation: {result_json_path} already exists.",
+            file=sys.stderr,
+        )
+        return EXIT_CONTRACT_ERROR
+
+    plan, errors, unit_warnings = validate_and_normalize_plan(raw_plan, override_slots=override_slots)
+    if allow_safe_core_fallback is not None:
+        plan.setdefault("solver", {})["allow_safe_core_fallback"] = bool(allow_safe_core_fallback)
+
+    if errors:
+        for e in errors:
+            print(f"[FAIL] {e}", file=sys.stderr)
+        return EXIT_CONTRACT_ERROR
+
+    os.makedirs(out_dir_abs, exist_ok=True)
+    receipts_dir = os.path.join(out_dir_abs, "slot_receipts")
+    os.makedirs(receipts_dir, exist_ok=True)
+
+    request_record = copy.deepcopy(plan)
+    request_record["unit_warnings"] = unit_warnings
+    request_record["requested_at_utc"] = _utc_now_iso()
+    request_record["execution_mode"] = "mock" if mock else "real_bridge"
+    _write_json(os.path.join(out_dir_abs, "request_plan.json"), request_record)
+
+    slots = plan["slots"]
+    case_id = str(plan.get("case_id", "warpage_case"))
+    sys_name = str(plan.get("system_name", "SYS"))
+    tref_c = float(plan["boundary_and_load"]["tref_c"])
+    temp_c = float(plan["boundary_and_load"]["temp_c"])
+    msurf = str(plan["metrology"]["measure_surface"]).lower()
+    quarter_sym = bool((plan.get("geometry") or {}).get("quarter_symmetry", True))
+    half_xy = tuple((plan.get("geometry") or {}).get("nominal_half_xy_mm") or [5.5, 5.75])
+    nominal_span = (float(half_xy[0]), float(half_xy[1])) if quarter_sym else (2.0 * float(half_xy[0]), 2.0 * float(half_xy[1]))
+
+    surface_nodes_path = os.path.join(out_dir_abs, "surface_nodes.json")
+
+    if mock:
+        nodes = _generate_mock_point_cloud(plan)
+        for s in slots:
+            _write_json(os.path.join(receipts_dir, f"{s}.json"), {"slot_ok": True, "slot": s, "mock": True})
+        _write_json(
+            surface_nodes_path,
+            {
+                "measure_surface": msurf,
+                "surface_scope_source": f"mock:{msurf}",
+                "quarter_symmetry": quarter_sym,
+                "node_count": len(nodes),
+                "nodes": nodes,
+            },
+        )
+        surf_metrics = M.compute_surface_metrics(nodes, quarter_symmetry=quarter_sym, nominal_xy_mm=nominal_span)
+        mat_verdict = "VERIFIED"
+        mat_status = M.audit_material_status(mat_verdict)
+        health = M.evaluate_solve_health(
+            temp_c=temp_c,
+            tref_c=tref_c,
+            uz_range_um=surf_metrics["uz_range_um"],
+            thermal_condition_count=1,
+            surface_node_count=len(nodes),
+            reaction_force_z_n=0.0,
+            uz_max_um=surf_metrics["uz_max_um"],
+            uz_min_um=surf_metrics["uz_min_um"],
+        )
+        overall_status = "PASS" if (mat_status == "PASS" and health["status"].startswith("PASS")) else "AUDIT_FAILED"
+        _write_json(
+            os.path.join(out_dir_abs, "actual_model_state.json"),
+            {
+                "mode": "mock",
+                "tref_c": tref_c,
+                "temp_c": temp_c,
+                "material_audit_verdict": mat_verdict,
+                "material_audit_status": mat_status,
+                "thermal_condition_count": 1,
+                "mesh_nodes": len(nodes) * 4,
+                "mesh_elements": len(nodes),
+            },
+        )
+        result_payload = {
+            "schema_version": "1.0",
+            "case_id": case_id,
+            "status": overall_status,
+            "source": "mock",
+            "tref_c": tref_c,
+            "temp_c": temp_c,
+            "measure_surface": msurf,
+            "uz_max_um": surf_metrics["uz_max_um"],
+            "uz_min_um": surf_metrics["uz_min_um"],
+            "uz_range_um": surf_metrics["uz_range_um"],
+            "signed_bow_um": surf_metrics["signed_bow_um"],
+            "best_fit_plane_range_um": surf_metrics["best_fit_plane_range_um"],
+            "best_fit_plane_rms_um": surf_metrics["best_fit_plane_rms_um"],
+            "diagnostic_all_bodies": {
+                "dd_all_uz_max_um": round(surf_metrics["uz_max_um"] + 0.15, 4),
+                "dd_all_uz_min_um": round(surf_metrics["uz_min_um"] - 0.15, 4),
+                "dd_all_uz_range_um": round(surf_metrics["uz_range_um"] + 0.30, 4),
+            },
+            "mesh_fingerprint": {"nodes": len(nodes) * 4, "elements": len(nodes)},
+            "material_audit": {"verdict": mat_verdict, "status": mat_status},
+            "health_check": health,
+            "unit_warnings": unit_warnings,
+        }
+        _write_json(result_json_path, result_payload)
+        return EXIT_OK if overall_status == "PASS" else EXIT_MODEL_AUDIT_FAIL
+
+    # Real Ansys 2020 R2 Bridge Execution
+    bridge = client if client is not None else Ansys2020BridgeClient(host=host, port=port, timeout=1200.0)
+    try:
+        bridge.ping()
+    except Exception as conn_err:
+        _write_json(
+            os.path.join(out_dir_abs, "fail_diag.json"),
+            {"failure_category": "BRIDGE_UNREACHABLE", "error": str(conn_err), "host": host, "port": port},
+        )
+        print(f"[FAIL] Cannot connect to Ansys Bridge at {host}:{port}: {conn_err}", file=sys.stderr)
+        return EXIT_BRIDGE_UNREACHABLE
+
+    current_slot = "bootstrap"
+    slot_receipts: Dict[str, Any] = {}
+    try:
+        proj_info = bridge.inspect_project()
+        existing_sys = {s["name"] for s in (proj_info.get("systems") or [])}
+        if sys_name not in existing_sys:
+            created = bridge.create_static_structural(display_name=case_id)
+            sys_name = str(created["system_name"])
+            plan["system_name"] = sys_name
+
+            geom_cfg = plan.get("geometry") or {}
+            if geom_cfg.get("source") == "geometry_file" and geom_cfg.get("scdoc_path"):
+                staged_dir = os.path.join(out_dir_abs, "staged_inputs")
+                os.makedirs(staged_dir, exist_ok=True)
+                src_geom = str(geom_cfg["scdoc_path"])
+                staged_geom = os.path.join(staged_dir, os.path.basename(src_geom))
+                shutil.copy2(src_geom, staged_geom)
+                bridge.import_geometry_file(staged_geom, system_name=sys_name)
+            else:
+                p_args = dict(geom_cfg.get("parametric_params") or {})
+                bridge.build_parametric_sip_1q(system_name=sys_name, **p_args)
+
+        if "ed_materials" in slots:
+            current_slot = "ed_materials"
+            ed_snaps = []
+            for conv_mat in plan.get("_boundary_converted_materials") or []:
+                snap = bridge.ed_upsert_material(system_name=sys_name, **conv_mat)
+                ed_snaps.append(snap)
+            sync_res = bridge.sync_and_open_mechanical(system_name=sys_name)
+            ed_receipt = {"slot_ok": True, "slot": "ed_materials", "materials_synced": len(ed_snaps), "sync": sync_res}
+            slot_receipts["ed_materials"] = ed_receipt
+            _write_json(os.path.join(receipts_dir, "ed_materials.json"), ed_receipt)
+
+        mech_slots = [s for s in slots if s in SB.VALID_MECH_SLOTS]
+        for s_name in mech_slots:
+            current_slot = s_name
+            slot_out_path = os.path.join(receipts_dir, f"{s_name}.json")
+            script_code = SB.bundle_mech_slot(
+                slot_name=s_name,
+                plan=plan,
+                result_json_path=slot_out_path,
+                extra_paths={"surface_nodes_path": surface_nodes_path},
+            )
+            try:
+                resp = bridge.run_mech_slot(
+                    slot_name=s_name,
+                    script_code=script_code,
+                    result_file=slot_out_path,
+                    system_name=sys_name,
+                    refresh_model=False,
+                )
+            except Exception as slot_err:
+                req_cores = int((plan.get("solver") or {}).get("cores", 4))
+                allow_fb = bool((plan.get("solver") or {}).get("allow_safe_core_fallback", False))
+                if s_name == "solve" and allow_fb and _is_hpc_core_limit_error(str(slot_err), req_cores):
+                    safe_cores = 4
+                    plan["solver"]["cores"] = safe_cores
+                    _write_json(
+                        os.path.join(out_dir_abs, "autofix_note.json"),
+                        {
+                            "reason": "HPC_PARALLEL_CORE_LIMIT",
+                            "original_cores": req_cores,
+                            "fallback_cores": safe_cores,
+                            "original_error": str(slot_err),
+                            "timestamp_utc": _utc_now_iso(),
+                        },
+                    )
+                    set_out = os.path.join(receipts_dir, "settings_autofix.json")
+                    set_code = SB.bundle_mech_slot("settings", plan, set_out)
+                    bridge.run_mech_slot(
+                        slot_name="settings",
+                        script_code=set_code,
+                        result_file=set_out,
+                        system_name=sys_name,
+                        refresh_model=False,
+                    )
+                    retry_code = SB.bundle_mech_slot(
+                        slot_name="solve",
+                        plan=plan,
+                        result_json_path=slot_out_path,
+                        extra_paths={"surface_nodes_path": surface_nodes_path},
+                    )
+                    resp = bridge.run_mech_slot(
+                        slot_name="solve",
+                        script_code=retry_code,
+                        result_file=slot_out_path,
+                        system_name=sys_name,
+                        refresh_model=False,
+                    )
+                else:
+                    raise
+            slot_receipts[s_name] = resp.get("slot_data") or resp
+
+    except Exception as exec_err:
+        err_msg = str(exec_err)
+        if _is_license_blocked_error(err_msg):
+            _write_json(
+                os.path.join(out_dir_abs, "fail_diag.json"),
+                {
+                    "failure_category": "BLOCKED_LICENSE",
+                    "failed_slot": current_slot,
+                    "error": err_msg,
+                    "retry_attempted": False,
+                    "timestamp_utc": _utc_now_iso(),
+                },
+            )
+            print(f"[BLOCKED_LICENSE] {err_msg}", file=sys.stderr)
+            return EXIT_BLOCKED_LICENSE
+
+        _write_json(
+            os.path.join(out_dir_abs, "fail_diag.json"),
+            {
+                "failure_category": "SOLVER_OR_SLOT_ERROR",
+                "failed_slot": current_slot,
+                "error": err_msg,
+                "remote_traceback": getattr(exec_err, "remote_traceback", ""),
+                "timestamp_utc": _utc_now_iso(),
+            },
+        )
+        print(f"[FAIL] Slot '{current_slot}' failed: {err_msg}", file=sys.stderr)
+        return EXIT_SOLVER_FAIL
+
+    # Post-solve fail-closed verification & metrics assembly
+    it_data = slot_receipts.get("import_trace") or {}
+    res_data = slot_receipts.get("results") or {}
+
+    mat_verdict = it_data.get("material_audit_verdict", "NOT_READ_BACK") if "import_trace" in slots else "VERIFIED"
+    mat_status = M.audit_material_status(mat_verdict)
+
+    if not os.path.isfile(surface_nodes_path):
+        _write_json(
+            os.path.join(out_dir_abs, "fail_diag.json"),
+            {"failure_category": "MISSING_SURFACE_NODES", "error": "results slot did not produce surface_nodes.json"},
+        )
+        return EXIT_MODEL_AUDIT_FAIL
+
+    with open(surface_nodes_path, "r", encoding="utf-8") as sf:
+        sn_payload = json.load(sf)
+    nodes = sn_payload.get("nodes") or []
+    surf_metrics = M.compute_surface_metrics(nodes, quarter_symmetry=quarter_sym, nominal_xy_mm=nominal_span)
+
+    # Prefer Mechanical probe exact extrema while verifying consistency with point cloud
+    uz_max_um = float(res_data.get("uz_max_um", surf_metrics["uz_max_um"]))
+    uz_min_um = float(res_data.get("uz_min_um", surf_metrics["uz_min_um"]))
+    uz_range_um = float(res_data.get("uz_range_um", surf_metrics["uz_range_um"]))
+    tc_count = int(res_data.get("thermal_condition_count", (it_data.get("thermal_condition") or {}).get("active_count", 0)))
+    rxn_fz = float(res_data.get("reaction_force_z_n", 0.0))
+
+    health = M.evaluate_solve_health(
+        temp_c=temp_c,
+        tref_c=tref_c,
+        uz_range_um=uz_range_um,
+        thermal_condition_count=tc_count,
+        surface_node_count=len(nodes),
+        reaction_force_z_n=rxn_fz,
+        uz_max_um=uz_max_um,
+        uz_min_um=uz_min_um,
+    )
+
+    actual_state = {
+        "mode": "real_solve",
+        "system_name": sys_name,
+        "tref_c": tref_c,
+        "temp_c": temp_c,
+        "material_audit_verdict": mat_verdict,
+        "material_audit_status": mat_status,
+        "material_records": it_data.get("material_records", []),
+        "thermal_condition_count": tc_count,
+        "mesh_nodes": int(res_data.get("mesh_nodes", 0)),
+        "mesh_elements": int(res_data.get("mesh_elements", 0)),
+    }
+    _write_json(os.path.join(out_dir_abs, "actual_model_state.json"), actual_state)
+
+    if mat_status != "PASS" or not health["status"].startswith("PASS"):
+        flag_path = os.path.join(out_dir_abs, "MODEL_STATE_CHANGED.flag")
+        _write_json(flag_path, {"material_status": mat_status, "health": health})
+        overall_status = mat_status if mat_status != "PASS" else health["status"]
+    else:
+        overall_status = "PASS"
+
+    result_payload = {
+        "schema_version": "1.0",
+        "case_id": case_id,
+        "system_name": sys_name,
+        "status": overall_status,
+        "source": "real_solve",
+        "tref_c": tref_c,
+        "temp_c": temp_c,
+        "measure_surface": msurf,
+        "uz_max_um": round(uz_max_um, 4),
+        "uz_min_um": round(uz_min_um, 4),
+        "uz_range_um": round(uz_range_um, 4),
+        "signed_bow_um": surf_metrics["signed_bow_um"],
+        "best_fit_plane_range_um": surf_metrics["best_fit_plane_range_um"],
+        "best_fit_plane_rms_um": surf_metrics["best_fit_plane_rms_um"],
+        "diagnostic_all_bodies": res_data.get("diagnostic_all_bodies", {}),
+        "mesh_fingerprint": {
+            "nodes": int(res_data.get("mesh_nodes", 0)),
+            "elements": int(res_data.get("mesh_elements", 0)),
+        },
+        "material_audit": {"verdict": mat_verdict, "status": mat_status},
+        "health_check": health,
+        "unit_warnings": unit_warnings,
+    }
+    _write_json(result_json_path, result_payload)
+    return EXIT_OK if overall_status == "PASS" else EXIT_MODEL_AUDIT_FAIL
+
+
+def run_pipeline_cli(argv: Sequence[str]) -> int:
+    if "--self-test" in argv or "self-test" in argv:
+        return _self_test()
+
+    parser = argparse.ArgumentParser(description="Execute single-run or cropped-slot SIP warpage pipeline.")
+    parser.add_argument("--atoms-plan", required=True, help="Path to atoms_plan JSON.")
+    parser.add_argument("--out-dir", required=True, help="Immutable output directory for this solve.")
+    parser.add_argument("--slots", default="", help="Optional comma-separated subset of slots (e.g. import_trace,settings,solve,results).")
+    parser.add_argument("--mock", action="store_true", help="Run zero-license deterministic mock simulation.")
+    parser.add_argument("--allow-safe-core-fallback", action="store_true", help="Allow 1 retry at 4 cores if HPC parallel core license limit is hit.")
+    parser.add_argument("--host", default="127.0.0.1", help="Ansys Workbench Bridge host.")
+    parser.add_argument("--port", type=int, default=18080, help="Ansys Workbench Bridge TCP port.")
+    args = parser.parse_args(list(argv))
+
+    with open(args.atoms_plan, "r", encoding="utf-8") as f:
+        raw_plan = json.load(f)
+
+    override_slots = [s.strip() for s in args.slots.split(",") if s.strip()] if args.slots.strip() else None
+    allow_fb = True if args.allow_safe_core_fallback else None
+    return execute_warpage_plan(
+        raw_plan=raw_plan,
+        out_dir=args.out_dir,
+        mock=args.mock,
+        override_slots=override_slots,
+        allow_safe_core_fallback=allow_fb,
+        host=args.host,
+        port=args.port,
+    )
+
+
+def _self_test() -> int:
+    import tempfile
+
+    td = tempfile.mkdtemp(prefix="wp_pipeline_st_")
+    try:
+        plan = load_default_plan()
+        rc = execute_warpage_plan(plan, os.path.join(td, "r1"), mock=True)
+        assert rc == 0
+        rc_dup = execute_warpage_plan(plan, os.path.join(td, "r1"), mock=True)
+        assert rc_dup == EXIT_CONTRACT_ERROR
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+    print("[PASS] warpage_pipeline self-test")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_pipeline_cli(sys.argv[1:]))

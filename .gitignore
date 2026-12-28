@@ -16,3 +16,7 @@ Thumbs.db
 *.lock
 *.err
 *.out
+
+# Local review reference exports (do not commit)
+docs/封装翘曲仿真审查.md
+docs/封装翘曲仿真审查.pdf

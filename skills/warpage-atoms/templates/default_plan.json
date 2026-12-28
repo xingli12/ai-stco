@@ -1,0 +1,88 @@
+{
+  "schema_version": "1.0",
+  "case_id": "pop_a01_coreA_T25",
+  "system_name": "SYS",
+  "slots": [
+    "ed_materials",
+    "import_trace",
+    "mesh",
+    "settings",
+    "solve",
+    "results"
+  ],
+  "geometry": {
+    "source": "parametric_sip_1q",
+    "scdoc_path": null,
+    "quarter_symmetry": true,
+    "nominal_half_xy_mm": [5.5, 5.75],
+    "parametric_params": {
+      "half_pkg_x_mm": 5.5,
+      "half_pkg_y_mm": 5.75,
+      "substrate_thk_mm": 0.14,
+      "die_half_x_mm": 4.241,
+      "die_half_y_mm": 4.247,
+      "die_thk_mm": 0.22,
+      "total_thk_mm": 0.68,
+      "share_topology": true
+    }
+  },
+  "materials": {
+    "tref_c": 175.0,
+    "definitions": [
+      {
+        "name": "SUB_CORE_A",
+        "density_kg_m3": 1900.0,
+        "temps_c": [25.0, 30.0, 175.0, 250.0, 260.0],
+        "youngs_mpa": [32000.0, 31800.0, 24000.0, 17200.0, 17000.0],
+        "poissons_ratio": [0.19, 0.19, 0.19, 0.19, 0.19],
+        "secant_cte_ppm": [13.5, 13.5, 14.0, 15.5, 15.5]
+      },
+      {
+        "name": "SI_DIE",
+        "density_kg_m3": 2330.0,
+        "temps_c": [25.0, 30.0, 175.0, 250.0, 260.0],
+        "youngs_mpa": [160000.0, 160000.0, 160000.0, 160000.0, 160000.0],
+        "poissons_ratio": [0.28, 0.28, 0.28, 0.28, 0.28],
+        "secant_cte_ppm": [2.49, 2.49, 2.49, 2.49, 2.49]
+      },
+      {
+        "name": "EMC_A01",
+        "density_kg_m3": 1950.0,
+        "temps_c": [25.0, 30.0, 175.0, 250.0, 260.0],
+        "youngs_mpa": [21183.0, 20800.0, 3500.0, 1520.0, 1483.0],
+        "poissons_ratio": [0.235, 0.235, 0.235, 0.235, 0.235],
+        "secant_cte_ppm": [15.5, 15.5, 28.0, 42.0, 42.0]
+      }
+    ],
+    "body_map": {
+      "Substrate": "SUB_CORE_A",
+      "Die": "SI_DIE",
+      "EMC": "EMC_A01"
+    },
+    "trace_material": null
+  },
+  "boundary_and_load": {
+    "tref_c": 175.0,
+    "temp_c": 25.0,
+    "weak_springs": "On",
+    "sym_x_ns": "NS_SymX",
+    "sym_y_ns": "NS_SymY"
+  },
+  "mesh": {
+    "element_size_mm": 0.40,
+    "element_order": "Quadratic",
+    "suppress_non_solid": true
+  },
+  "solver": {
+    "cores": 4,
+    "unit_system": "mm",
+    "allow_safe_core_fallback": false
+  },
+  "metrology": {
+    "measure_surface": "bottom",
+    "surface_ns_map": {
+      "bottom": "NS_BottomSurface",
+      "top": "NS_TopSurface"
+    }
+  }
+}
