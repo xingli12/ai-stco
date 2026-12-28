@@ -85,10 +85,14 @@ class TestViewer3DAndVisualPipeline(unittest.TestCase):
         ext_urls = re.findall(r"https?://", html_src)
         self.assertEqual(ext_urls, [], f"External URLs found in offline 3D HTML: {ext_urls}")
 
-        # Must contain interactive WebGL canvas, XYZ triad, origin axes toggle, scale slider, mirror toggle
+        # Must contain interactive WebGL canvas, XYZ triad, origin axes toggle, Max/Min markers, scale slider, mirror toggle
         self.assertIn("<canvas", html_src)
         self.assertIn("triadCanvas", html_src)
         self.assertIn("axesToggle", html_src)
+        self.assertIn("extremaToggle", html_src)
+        self.assertIn("maxMarker", html_src)
+        self.assertIn("minMarker", html_src)
+        self.assertIn("updateExtremaMarkers", html_src)
         self.assertIn("webgl", html_src.lower())
         self.assertIn("scaleSlider", html_src)
         self.assertIn("mirrorFull", html_src)

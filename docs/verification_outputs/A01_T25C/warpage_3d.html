@@ -53,6 +53,67 @@
     pointer-events: none;
     z-index: 10;
   }
+  #markersLayer {
+    position: fixed; inset: 0;
+    pointer-events: none;
+    z-index: 12;
+    overflow: hidden;
+  }
+  .ext-marker {
+    position: absolute; left: 0; top: 0;
+    display: none;
+    transform: translate(-50%, -50%);
+  }
+  .ext-dot {
+    width: 7px; height: 7px;
+    background: #ffffff;
+    border: 1.5px solid #0f172a;
+    box-shadow: 0 0 3px rgba(0, 0, 0, 0.45);
+  }
+  .ext-flag {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    height: 22px;
+    line-height: 20px;
+    padding: 0 8px;
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 700;
+    font-family: "Segoe UI", Consolas, monospace;
+    white-space: nowrap;
+    border: 1px solid rgba(0, 0, 0, 0.45);
+    border-radius: 3px;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.28);
+  }
+  .ext-flag.max-bg { background: #dc2626; }
+  .ext-flag.min-bg { background: #1d4ed8; }
+  /* Flag placed to the LEFT of node dot, arrow pointing right into dot */
+  .ext-flag.place-left {
+    right: 12px;
+  }
+  .ext-flag.place-left::after {
+    content: "";
+    position: absolute;
+    right: -7px; top: 50%; transform: translateY(-50%);
+    border-width: 6px 0 6px 7px;
+    border-style: solid;
+  }
+  .ext-flag.max-bg.place-left::after { border-color: transparent transparent transparent #dc2626; }
+  .ext-flag.min-bg.place-left::after { border-color: transparent transparent transparent #1d4ed8; }
+  /* Flag placed to the RIGHT of node dot, arrow pointing left into dot */
+  .ext-flag.place-right {
+    left: 12px;
+  }
+  .ext-flag.place-right::after {
+    content: "";
+    position: absolute;
+    left: -7px; top: 50%; transform: translateY(-50%);
+    border-width: 6px 7px 6px 0;
+    border-style: solid;
+  }
+  .ext-flag.max-bg.place-right::after { border-color: transparent #dc2626 transparent transparent; }
+  .ext-flag.min-bg.place-right::after { border-color: transparent #1d4ed8 transparent transparent; }
   h1 { font-size: 13.5px; font-weight: 700; margin-bottom: 4px; color: #0369a1; }
   .meta-line { font-size: 11.5px; color: var(--muted); margin-bottom: 2px; }
   .kpi-grid {
@@ -159,6 +220,10 @@
       <input type="checkbox" id="axesToggle" onchange="requestRender()" checked />
       <span>显示 X/Y/Z 坐标轴参考 (Origin Axes)</span>
     </label>
+    <label class="chk-row">
+      <input type="checkbox" id="extremaToggle" onchange="requestRender()" checked />
+      <span>标注 Max / Min 极值点位 (Mechanical 标签)</span>
+    </label>
   </div>
 
   <div class="ctrl-group">
@@ -171,6 +236,16 @@
   </div>
 </div>
 
+<div id="markersLayer">
+  <div id="maxMarker" class="ext-marker">
+    <div class="ext-dot"></div>
+    <div id="maxFlag" class="ext-flag max-bg place-right">Max</div>
+  </div>
+  <div id="minMarker" class="ext-marker">
+    <div class="ext-dot"></div>
+    <div id="minFlag" class="ext-flag min-bg place-left">Min</div>
+  </div>
+</div>
 <canvas id="triadCanvas" width="232" height="232"></canvas>
 <div id="helpBar" class="hud-card">
   鼠标左键拖拽：3D 旋转 (Orbit) &nbsp;|&nbsp; 滚轮：缩放 (Zoom) &nbsp;|&nbsp; 右键 / Shift+左键：平移 (Pan) &nbsp;|&nbsp; 悬停模型：探针读数
@@ -413,7 +488,8 @@ function rebuildBuffers() {
     const idxs = fc.nodes;
     if (!idxs || idxs.length < 3) continue;
 
-    for (const [sx, sy] of quadrants) {
+    for (let qIdx = 0; qIdx < quadrants.length; qIdx++) {
+      const [sx, sy] = quadrants[qIdx];
       const flip = (sx * sy) < 0;
       const ordered = flip ? [...idxs].reverse() : idxs;
       const pts = ordered.map(i => {
@@ -425,10 +501,14 @@ function rebuildBuffers() {
         minY = Math.min(minY, py); maxY = Math.max(maxY, py);
         minZ = Math.min(minZ, pz); maxZ = Math.max(maxZ, pz);
         minUz = Math.min(minUz, uz); maxUz = Math.max(maxUz, uz);
-        const pk = `${i}_${sx}_${sy}`;
+        const pk = `${bIdx}_${i}_${sx}_${sy}`;
         if (!seenProbe.has(pk)) {
           seenProbe.add(pk);
-          activeProbeNodes.push({ id: i, body: bodies[bIdx] || "Body", x: px, y: py, z: pz, dx, dy, dz, uz });
+          activeProbeNodes.push({
+            id: i, bIdx: bIdx, qIdx: qIdx,
+            body: bodies[bIdx] || "Body",
+            x: px, y: py, z: pz, dx, dy, dz, uz
+          });
         }
         return { px, py, pz, dx, dy, dz, uz };
       });
@@ -519,7 +599,7 @@ function setScale(s) {
 }
 
 function fitCamera() {
-  cam.distance = bboxRadius * 2.45;
+  cam.distance = bboxRadius * 2.78;
   cam.panX = 0.0;
   cam.panY = 0.0;
   requestRender();
@@ -692,6 +772,90 @@ function render() {
 
   // Pass 4: Synchronized corner XYZ orientation triad (like Ansys Mechanical)
   drawCornerTriad(right, up, dir);
+
+  // Pass 5: Mechanical-style Max / Min 3D node callout markers
+  updateExtremaMarkers();
+}
+
+function projectNodeToScreen(n, w, h) {
+  const px = n.x + n.dx * deformScale;
+  const py = n.y + n.dy * deformScale;
+  const pz = n.z + n.dz * deformScale;
+  const cx = currentMVP[0]*px + currentMVP[4]*py + currentMVP[8]*pz + currentMVP[12];
+  const cy = currentMVP[1]*px + currentMVP[5]*py + currentMVP[9]*pz + currentMVP[13];
+  const cw = currentMVP[3]*px + currentMVP[7]*py + currentMVP[11]*pz + currentMVP[15];
+  if (cw <= 0.0) return null;
+  return {
+    sx: (cx / cw * 0.5 + 0.5) * w,
+    sy: (-cy / cw * 0.5 + 0.5) * h,
+    cw: cw
+  };
+}
+
+function updateExtremaMarkers() {
+  const maxEl = document.getElementById("maxMarker");
+  const minEl = document.getElementById("minMarker");
+  const maxFlag = document.getElementById("maxFlag");
+  const minFlag = document.getElementById("minFlag");
+  if (!maxEl || !minEl) return;
+
+  if (!document.getElementById("extremaToggle").checked || !activeProbeNodes.length) {
+    maxEl.style.display = "none";
+    minEl.style.display = "none";
+    return;
+  }
+
+  const w = window.innerWidth, h = window.innerHeight;
+  let maxVal = -1e18, minVal = 1e18;
+  for (let i = 0; i < activeProbeNodes.length; i++) {
+    const n = activeProbeNodes[i];
+    if (!bodyVisible[n.bIdx]) continue;
+    if (n.uz > maxVal) maxVal = n.uz;
+    if (n.uz < minVal) minVal = n.uz;
+  }
+
+  // Among symmetric tied extrema (within 1e-4 um), pick the front-most in-viewport node closest to camera
+  const inFrame = pt => (pt && pt.sx >= 36 && pt.sx <= w - 36 && pt.sy >= 28 && pt.sy <= h - 56);
+  let maxBest = null, maxPt = null;
+  let minBest = null, minPt = null;
+  for (let i = 0; i < activeProbeNodes.length; i++) {
+    const n = activeProbeNodes[i];
+    if (!bodyVisible[n.bIdx]) continue;
+    if (Math.abs(n.uz - maxVal) <= 1e-4) {
+      const pt = projectNodeToScreen(n, w, h);
+      if (pt && (!maxPt || (inFrame(pt) && !inFrame(maxPt)) || (inFrame(pt) === inFrame(maxPt) && pt.cw < maxPt.cw))) {
+        maxBest = n; maxPt = pt;
+      }
+    }
+    if (Math.abs(n.uz - minVal) <= 1e-4) {
+      const pt = projectNodeToScreen(n, w, h);
+      if (pt && (!minPt || (inFrame(pt) && !inFrame(minPt)) || (inFrame(pt) === inFrame(minPt) && pt.cw < minPt.cw))) {
+        minBest = n; minPt = pt;
+      }
+    }
+  }
+
+  const placeMarker = (el, flagEl, label, node, pt, preferRight) => {
+    if (!node || !pt || pt.sx < -40 || pt.sx > w + 40 || pt.sy < -40 || pt.sy > h + 40) {
+      el.style.display = "none";
+      return;
+    }
+    el.style.display = "block";
+    el.style.left = `${pt.sx.toFixed(1)}px`;
+    el.style.top = `${pt.sy.toFixed(1)}px`;
+    const signStr = node.uz >= 0 ? `+${node.uz.toFixed(3)}` : node.uz.toFixed(3);
+    flagEl.textContent = `${label}  ${signStr} μm`;
+
+    let useRight = preferRight;
+    if (pt.sx < 290) useRight = true;
+    else if (pt.sx > w - 330) useRight = false;
+
+    flagEl.classList.toggle("place-right", useRight);
+    flagEl.classList.toggle("place-left", !useRight);
+  };
+
+  placeMarker(maxEl, maxFlag, "Max", maxBest, maxPt, true);
+  placeMarker(minEl, minFlag, "Min", minBest, minPt, false);
 }
 
 function drawCornerTriad(right, up, viewDir) {
