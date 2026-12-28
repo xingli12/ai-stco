@@ -22,6 +22,29 @@ if SCRIPTS_DIR not in sys.path:
 import statement as ST
 
 
+def _format_file_uri(path_str: str) -> str:
+    norm = str(path_str).replace("\\", "/")
+    if not norm.startswith("/"):
+        return f"file:///{norm}"
+    return f"file://{norm}"
+
+
+def _format_visual_links(vis: Any) -> str:
+    if not isinstance(vis, dict):
+        return "—"
+    parts: List[str] = []
+    if vis.get("html_3d"):
+        parts.append(f"[warpage_3d.html]({_format_file_uri(vis['html_3d'])})")
+    if vis.get("vtu_3d"):
+        parts.append(f"[warpage_3d.vtu]({_format_file_uri(vis['vtu_3d'])})")
+    pngs = vis.get("png_views") or {}
+    for vk in ("iso", "top", "bottom", "side"):
+        if pngs.get(vk):
+            bname = os.path.basename(str(pngs[vk]))
+            parts.append(f"[{bname}]({_format_file_uri(pngs[vk])})")
+    return " / ".join(parts) if parts else "—"
+
+
 def _render_group_table(title: str, rows: List[Dict[str, Any]], temp_c: float) -> List[str]:
     subset = sorted(
         [r for r in rows if abs(float(r["temp_c"]) - float(temp_c)) < 1e-6],
@@ -32,14 +55,15 @@ def _render_group_table(title: str, rows: List[Dict[str, Any]], temp_c: float) -
     lines = [
         f"#### {title} — {temp_c:g} ℃（按 UZ 极差升序，不与其他标定状态混排）",
         "",
-        "| Leg | uz_range (µm) | signed_bow (µm) | 标定状态 | forced |",
-        "|---|---:|---:|---|---|",
+        "| Leg | uz_range (µm) | signed_bow (µm) | 标定状态 | forced | 3D 交互云图与截图 |",
+        "|---|---:|---:|---|---|---|",
     ]
     for r in subset:
         sb = r.get("signed_bow_um")
         sb_str = f"{float(sb):.4f}" if sb is not None else "N/A"
+        vlinks = _format_visual_links(r.get("visual_artifacts"))
         lines.append(
-            f"| `{r['leg']}` | {float(r['uz_range_um']):.4f} | {sb_str} | `{r.get('calibration_group')}` | `{bool(r.get('forced'))}` |"
+            f"| `{r['leg']}` | {float(r['uz_range_um']):.4f} | {sb_str} | `{r.get('calibration_group')}` | `{bool(r.get('forced'))}` | {vlinks} |"
         )
     lines.append("")
     return lines

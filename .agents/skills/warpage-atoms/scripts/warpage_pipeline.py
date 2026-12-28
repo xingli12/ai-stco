@@ -57,6 +57,7 @@ for _p in (SCRIPTS_DIR, REPO_ROOT):
 from ai_controller.ansys_client import Ansys2020BridgeClient, AnsysBridgeError
 import metrics_atoms as M
 import slot_bundler as SB
+import viewer_3d as V3D
 
 EXIT_OK = 0
 EXIT_CONTRACT_ERROR = 2
@@ -282,6 +283,10 @@ def execute_warpage_plan(
     nominal_span = (float(half_xy[0]), float(half_xy[1])) if quarter_sym else (2.0 * float(half_xy[0]), 2.0 * float(half_xy[1]))
 
     surface_nodes_path = os.path.join(out_dir_abs, "surface_nodes.json")
+    mesh_3d_path = os.path.join(out_dir_abs, "warpage_mesh_3d.json")
+    views_dir = os.path.join(out_dir_abs, "views")
+    html_3d_path = os.path.join(out_dir_abs, "warpage_3d.html")
+    vtu_3d_path = os.path.join(out_dir_abs, "warpage_3d.vtu")
 
     if mock:
         nodes = _generate_mock_point_cloud(plan)
@@ -298,6 +303,28 @@ def execute_warpage_plan(
             },
         )
         surf_metrics = M.compute_surface_metrics(nodes, quarter_symmetry=quarter_sym, nominal_xy_mm=nominal_span)
+        mock_mesh_3d = V3D.build_mock_mesh_3d(plan, nodes)
+        _write_json(mesh_3d_path, mock_mesh_3d)
+        v_meta = {
+            "case_id": case_id,
+            "temp_c": temp_c,
+            "tref_c": tref_c,
+            "measure_surface": msurf,
+            "uz_max_um": surf_metrics["uz_max_um"],
+            "uz_min_um": surf_metrics["uz_min_um"],
+            "uz_range_um": surf_metrics["uz_range_um"],
+            "signed_bow_um": surf_metrics["signed_bow_um"],
+            "mesh_nodes": len(nodes) * 4,
+            "mesh_elements": len(nodes),
+        }
+        V3D.export_warpage_html(mock_mesh_3d, v_meta, html_3d_path)
+        V3D.export_warpage_vtu(mock_mesh_3d, vtu_3d_path)
+        png_views = {
+            "iso": V3D.write_mock_contour_png(os.path.join(views_dir, "contour_iso.png"), seed_shift=0.0),
+            "top": V3D.write_mock_contour_png(os.path.join(views_dir, "contour_top.png"), seed_shift=0.08),
+            "bottom": V3D.write_mock_contour_png(os.path.join(views_dir, "contour_bottom.png"), seed_shift=-0.08),
+            "side": V3D.write_mock_contour_png(os.path.join(views_dir, "contour_side.png"), seed_shift=0.04),
+        }
         mat_verdict = "VERIFIED"
         mat_status = M.audit_material_status(mat_verdict)
         health = M.evaluate_solve_health(
@@ -346,6 +373,12 @@ def execute_warpage_plan(
             "mesh_fingerprint": {"nodes": len(nodes) * 4, "elements": len(nodes)},
             "material_audit": {"verdict": mat_verdict, "status": mat_status},
             "health_check": health,
+            "visual_artifacts": {
+                "html_3d": html_3d_path,
+                "vtu_3d": vtu_3d_path,
+                "mesh_3d_json": mesh_3d_path,
+                "png_views": png_views,
+            },
             "unit_warnings": unit_warnings,
         }
         _write_json(result_json_path, result_payload)
@@ -404,7 +437,11 @@ def execute_warpage_plan(
                 slot_name=s_name,
                 plan=plan,
                 result_json_path=slot_out_path,
-                extra_paths={"surface_nodes_path": surface_nodes_path},
+                extra_paths={
+                    "surface_nodes_path": surface_nodes_path,
+                    "mesh_3d_path": mesh_3d_path,
+                    "views_dir": views_dir,
+                },
             )
             try:
                 resp = bridge.run_mech_slot(
@@ -543,6 +580,31 @@ def execute_warpage_plan(
     else:
         overall_status = "PASS"
 
+    # Build interactive WebGL 3D HTML & VTU from extracted warpage_mesh_3d.json (or fallback from surface_nodes)
+    if os.path.isfile(mesh_3d_path):
+        with open(mesh_3d_path, "r", encoding="utf-8") as m3f:
+            real_mesh_3d = json.load(m3f)
+    else:
+        real_mesh_3d = V3D.build_mock_mesh_3d(plan, nodes)
+        _write_json(mesh_3d_path, real_mesh_3d)
+
+    v_meta_real = {
+        "case_id": case_id,
+        "temp_c": temp_c,
+        "tref_c": tref_c,
+        "measure_surface": msurf,
+        "uz_max_um": round(uz_max_um, 4),
+        "uz_min_um": round(uz_min_um, 4),
+        "uz_range_um": round(uz_range_um, 4),
+        "signed_bow_um": surf_metrics["signed_bow_um"],
+        "mesh_nodes": int(res_data.get("mesh_nodes", 0)),
+        "mesh_elements": int(res_data.get("mesh_elements", 0)),
+    }
+    V3D.export_warpage_html(real_mesh_3d, v_meta_real, html_3d_path)
+    V3D.export_warpage_vtu(real_mesh_3d, vtu_3d_path)
+    raw_png_views = res_data.get("png_views") or {}
+    clean_png_views = {k: v for k, v in raw_png_views.items() if k in ("iso", "top", "bottom", "side") and isinstance(v, str)}
+
     result_payload = {
         "schema_version": "1.0",
         "case_id": case_id,
@@ -565,6 +627,12 @@ def execute_warpage_plan(
         },
         "material_audit": {"verdict": mat_verdict, "status": mat_status},
         "health_check": health,
+        "visual_artifacts": {
+            "html_3d": html_3d_path,
+            "vtu_3d": vtu_3d_path,
+            "mesh_3d_json": mesh_3d_path,
+            "png_views": clean_png_views,
+        },
         "unit_warnings": unit_warnings,
     }
     _write_json(result_json_path, result_payload)

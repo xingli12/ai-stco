@@ -46,7 +46,7 @@ python skills/warpage-atoms/scripts/sync_install.py
 | `mesh` | Suppress non-solid bodies, apply element size/order, `GenerateMesh()`, record node/element fingerprint |
 | `settings` | Set `StandardNMM` (`mm`) unit system and solver CPU core count |
 | `solve` | Attach `AI_DDZ_Surface` (`bottom`/`top`) + diagnostic `AI_DDZ_All`, run `Solve(True)` |
-| `results` | Write `surface_nodes.json` `[(x_mm, y_mm, z_mm, uz_um)]`, `result.json`, weak-spring Z-reaction check, and zero-warpage guard (`\|temp - tref\| > 1e-6` and `uz_range_um >= 1e-3 μm`) |
+| `results` | Write `surface_nodes.json`, `warpage_mesh_3d.json`, **offline WebGL interactive `warpage_3d.html`**, **ParaView `warpage_3d.vtu`**, **Mechanical viewport PNGs (`views/contour_iso.png`, `contour_top.png`, `contour_bottom.png`)**, `result.json`, weak-spring Z-reaction check, and zero-warpage guard (`\|temp - tref\| > 1e-6` and `uz_range_um >= 1e-3 μm`) |
 
 ## Exit Codes (`warpage_pipeline.py`)
 

@@ -26,10 +26,12 @@ SKILL_DIR = os.path.abspath(os.path.join(SCRIPTS_DIR, ".."))
 SELF_TESTS: List[Tuple[str, List[str]]] = [
     ("metrics_atoms.py", ["--self-test"]),
     ("slot_bundler.py", ["--self-test"]),
+    ("viewer_3d.py", ["--self-test"]),
     ("cases_build.py", ["--self-test"]),
     ("warpage_pipeline.py", ["--self-test"]),
     ("test_metrics_and_bundler.py", []),
     ("test_pipeline_offline.py", []),
+    ("test_viewer_3d.py", []),
     ("test_gates.py", []),
 ]
 

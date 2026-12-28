@@ -405,6 +405,7 @@ def run_direct_study(
                             "signed_bow_um": sim_res.get("signed_bow_um"),
                             "calibration_group": cal_group,
                             "forced": bool(doe_state != "FINAL"),
+                            "visual_artifacts": sim_res.get("visual_artifacts"),
                         })
 
         overall = "PASS" if (cal_converged and verify_ok) else ("FORCED_COMPLETE" if doe_state.startswith("FORCED") else "NOT_CONVERGED")

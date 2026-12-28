@@ -46,8 +46,13 @@ def bundle_mech_slot(
         raise ValueError(f"Unknown Mechanical slot '{slot_name}'. Valid slots: {VALID_MECH_SLOTS}")
 
     runtime_cfg = dict(plan)
-    if extra_paths and "surface_nodes_path" in extra_paths:
-        runtime_cfg["_surface_nodes_path"] = extra_paths["surface_nodes_path"]
+    if extra_paths:
+        if "surface_nodes_path" in extra_paths:
+            runtime_cfg["_surface_nodes_path"] = extra_paths["surface_nodes_path"]
+        if "mesh_3d_path" in extra_paths:
+            runtime_cfg["_mesh_3d_path"] = extra_paths["mesh_3d_path"]
+        if "views_dir" in extra_paths:
+            runtime_cfg["_views_dir"] = extra_paths["views_dir"]
 
     cfg_json = json.dumps(runtime_cfg, ensure_ascii=False)
     cfg_escaped = _escape_for_raw_triple_double_quotes(cfg_json)
