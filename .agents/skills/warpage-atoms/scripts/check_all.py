@@ -47,6 +47,7 @@ NO_SELF_TEST: Dict[str, str] = {
     "atoms/__init__.py": "Package marker.",
     "atoms/mech/__init__.py": "Package marker.",
     "atoms/mech/common.py": "IronPython 2.7 Mechanical snippet; AST-validated in slot_bundler.py.",
+    "atoms/mech/atomic_ops.py": "Fine-grained IronPython 2.7 atomic op snippets; AST-validated in slot_bundler.py.",
     "atoms/mech/import_trace.py": "IronPython 2.7 Mechanical snippet; AST-validated in slot_bundler.py.",
     "atoms/mech/mesh.py": "IronPython 2.7 Mechanical snippet; AST-validated in slot_bundler.py.",
     "atoms/mech/settings.py": "IronPython 2.7 Mechanical snippet; AST-validated in slot_bundler.py.",

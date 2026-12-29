@@ -122,6 +122,98 @@ REGISTRY_DATA: Dict[str, Any] = {
             },
         },
     },
+    "atomic_ops": {
+        "set_symmetry_bc": {
+            "parent_slot": "import_trace",
+            "intent": "Attach 1/4 symmetry regions (Symmetric or Frictionless) with 2020 R2 safe auto face detection.",
+            "idempotent": True,
+            "plan_allowed": True,
+            "channel": "mech",
+        },
+        "import_external_trace": {
+            "parent_slot": "import_trace",
+            "intent": "Recursively discover Imported Trace objects, apply trace_material/discretization/scope, ImportLoad, and emit tree_dump.",
+            "idempotent": True,
+            "plan_allowed": True,
+            "channel": "mech",
+        },
+        "assign_body_materials": {
+            "parent_slot": "import_trace",
+            "intent": "Assign body/layer materials with 4-state readback audit (VERIFIED/PARTIAL/MISMATCH/UNREAD).",
+            "idempotent": True,
+            "plan_allowed": True,
+            "channel": "mech",
+        },
+        "set_thermal_condition": {
+            "parent_slot": "import_trace",
+            "intent": "Idempotently maintain exactly 1 ThermalCondition and update EnvironmentTemperature/Tref.",
+            "idempotent": True,
+            "plan_allowed": True,
+            "channel": "mech",
+        },
+        "set_solver_cores": {
+            "parent_slot": "settings",
+            "intent": "Update MaxNumberOfCores only (used by HPC dynamic fallback without re-running full settings).",
+            "idempotent": True,
+            "plan_allowed": True,
+            "channel": "mech",
+        },
+        "add_result_probes": {
+            "parent_slot": "solve",
+            "intent": "Attach AI_DDZ_Surface (single_largest), AI_DDZ_All, and optional AI_EqvStress_All probes.",
+            "idempotent": True,
+            "plan_allowed": True,
+            "channel": "mech",
+        },
+        "extract_surface_nodes_meta": {
+            "parent_slot": "results",
+            "intent": "Resolve single_largest inner-window measurement face selection and emit diagnostic scope metadata.",
+            "idempotent": True,
+            "plan_allowed": True,
+            "channel": "mech",
+        },
+        "export_contour_views": {
+            "parent_slot": "results",
+            "intent": "Export 4-view (iso/top/bottom/side) Mechanical PNG contour screenshots.",
+            "idempotent": True,
+            "plan_allowed": True,
+            "channel": "mech",
+        },
+        "fit_warpage_surface": {
+            "parent_slot": "results",
+            "intent": "Pure-stdlib biquadratic surface least-squares fit (A..F, R^2, RMS, sign) -> fit.json.",
+            "idempotent": True,
+            "plan_allowed": True,
+            "channel": "offline_python",
+        },
+    },
+    "lifecycle_atoms": {
+        "wb_open_project": {
+            "intent": "Open an existing Workbench .wbpj project (assistant/manual only; forbidden in plan.steps).",
+            "plan_allowed": False,
+            "bridge_action": "open_project",
+        },
+        "wb_save_project": {
+            "intent": "Save active Workbench .wbpj project (assistant/manual only; forbidden in plan.steps).",
+            "plan_allowed": False,
+            "bridge_action": "save_project",
+        },
+        "wb_refresh_models": {
+            "intent": "Dedicated WB-side Model.Refresh() action decoupled from ALLOW_CUSTOM_EXEC=0 (never calls RefreshMaterials).",
+            "plan_allowed": False,
+            "bridge_action": "refresh_models",
+        },
+        "wb_close_mechanical": {
+            "intent": "Gracefully close open Mechanical database(s) (assistant/manual only; forbidden in plan.steps).",
+            "plan_allowed": False,
+            "bridge_action": "close_project",
+        },
+        "wb_shutdown": {
+            "intent": "Stop bridge TCP/HUD cleanly (assistant/manual only; forbidden in plan.steps).",
+            "plan_allowed": False,
+            "bridge_action": "shutdown",
+        },
+    },
 }
 
 
@@ -138,6 +230,9 @@ def _self_test() -> int:
         loaded = json.load(f)
     assert loaded["slot_order"] == SLOT_ORDER
     assert len(loaded["atoms"]) == 6
+    assert len(loaded["atomic_ops"]) == 9
+    assert len(loaded["lifecycle_atoms"]) == 5
+    assert all(v["plan_allowed"] is False for v in loaded["lifecycle_atoms"].values())
     print("[PASS] gen_registry self-test")
     return 0
 

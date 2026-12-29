@@ -45,6 +45,7 @@ def load_registry() -> Dict[str, Any]:
 FORBIDDEN_IN_PLAN_ATOMS = frozenset({
     "wb_open_project",
     "wb_save_project",
+    "wb_refresh_models",
     "wb_close_mechanical",
     "wb_shutdown",
 })
