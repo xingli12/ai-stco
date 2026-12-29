@@ -529,6 +529,12 @@ def run_direct_study(
     doe_rows: List[Dict[str, Any]] = []
     doe_state = "NOT_RUN"
 
+    def _set_cte_and_refresh(m_name: str, t_val: float, c_ppm: float) -> Any:
+        res = ed_set_cte_fn(m_name, t_val, c_ppm)
+        if ed_refresh_fn is not None:
+            ed_refresh_fn()
+        return res
+
     try:
         # 3. STAGE A: Calibration (per-temperature independent)
         for temp in temps_c:
@@ -539,7 +545,7 @@ def run_direct_study(
 
             for rnd, cte_ppm in enumerate(cand_ctes, 1):
                 M.validate_cte_ppm_input(cte_ppm)
-                ed_set_cte_fn(mat_name, temp, cte_ppm)
+                _set_cte_and_refresh(mat_name, temp, cte_ppm)
                 final_cte_ppm[t_key] = cte_ppm
 
                 retries = 0
@@ -636,7 +642,7 @@ def run_direct_study(
                                 cte_ppm = float(new_mat_ctes[t_key])
                                 final_cte_ppm[t_key] = cte_ppm
                         else:
-                            ed_set_cte_fn(mat_name, temp, cte_ppm)
+                            _set_cte_and_refresh(mat_name, temp, cte_ppm)
 
                 best_verdict = evaluate_round_verdict(round_residuals, tol_um)
                 for row in plan_csv_rows[-len(cal_legs):]:
@@ -661,7 +667,7 @@ def run_direct_study(
             t_key = f"{temp:g}"
             mat_name = tunables_by_temp.get(t_key, str(direct_cfg.get("default_material", "EMC_A01")))
             cte_ppm = final_cte_ppm[t_key]
-            ed_set_cte_fn(mat_name, temp, cte_ppm)
+            _set_cte_and_refresh(mat_name, temp, cte_ppm)
             for leg in verify_legs:
                 rkey = C.make_solve_resume_key(leg, temp, 0, mat_name, cte_ppm, tref_c)
                 if rkey in done_solves:
@@ -705,7 +711,7 @@ def run_direct_study(
                     t_key = f"{temp:g}"
                     mat_name = tunables_by_temp.get(t_key, str(direct_cfg.get("default_material", "EMC_A01")))
                     cte_ppm = final_cte_ppm[t_key]
-                    ed_set_cte_fn(mat_name, temp, cte_ppm)
+                    _set_cte_and_refresh(mat_name, temp, cte_ppm)
                     for leg in doe_legs:
                         rkey = C.make_solve_resume_key(leg, temp, 0, mat_name, cte_ppm, tref_c)
                         if rkey in done_solves:
@@ -752,7 +758,7 @@ def run_direct_study(
     for t_key, b_cte in baseline_cte_ppm.items():
         mat_name = tunables_by_temp.get(t_key, str(direct_cfg.get("default_material", "EMC_A01")))
         try:
-            ed_set_cte_fn(mat_name, float(t_key), b_cte)
+            _set_cte_and_refresh(mat_name, float(t_key), b_cte)
         except Exception:
             restore_ok = False
 
@@ -812,6 +818,153 @@ def _self_test() -> int:
     assert evaluate_round_verdict({"leg20": 2.0, "leg21": -2.0}, 1.0) == "INFEASIBLE_OPPOSITE_SIGN"
     print("[PASS] calib_direct self-test")
     return 0
+
+
+def _load_warpage_pipeline_execute() -> Callable[..., int]:
+    """Lazily load warpage_pipeline.execute_warpage_plan (keeps warpage-study standalone-isolated)."""
+    repo_root = C.resolve_repo_root()
+    atoms_dir = os.path.join(repo_root, "skills", "warpage-atoms", "scripts")
+    if os.path.isdir(atoms_dir) and atoms_dir not in sys.path:
+        sys.path.insert(0, atoms_dir)
+    try:
+        import warpage_pipeline as WP
+        return WP.execute_warpage_plan
+    except ImportError as ex:
+        raise RuntimeError(
+            "warpage_pipeline.execute_warpage_plan not available for live solve "
+            f"(checked {atoms_dir}). Ensure warpage-atoms is installed or set AI_STCO_REPO_ROOT."
+        ) from ex
+
+
+def build_live_solve_fn(
+    client: Any,
+    direct_cfg: Dict[str, Any],
+    pipeline_fn: Optional[Callable[..., int]] = None,
+) -> Callable[[str, float, str, float, int, bool, str], Dict[str, Any]]:
+    """
+    Build real-bridge solve_fn reusing direct_build systems (NEVER calls create_static_structural):
+    - Maps leg -> existing Workbench system via direct_cfg['system_map']
+    - prep_needed=True  -> slots ('import_trace', 'mesh', 'settings', 'solve', 'results')
+    - prep_needed=False -> slots ('import_trace', 'settings', 'solve', 'results') (mesh reuse)
+    - Skips ed_materials so shared chain-head ED written by ed_set_cte_fn is preserved
+    - Reads result.json -> uz_range_um, signed_bow_um, mesh_nodes, source='real_solve'
+    - Fails closed with status='FAIL' + reason on any error / missing file (NEVER falls back to mock)
+    - Does NOT touch orchestrator.consume_budget (budget is charged once in run_direct_study).
+    """
+    exec_fn = pipeline_fn if pipeline_fn is not None else _load_warpage_pipeline_execute()
+    sys_map: Dict[str, str] = dict(direct_cfg.get("system_map") or {})
+    tref_c = float(direct_cfg.get("tref_c", 175.0))
+    base_plan_path = direct_cfg.get("base_plan_path")
+    base_plans_by_leg: Dict[str, Any] = dict(direct_cfg.get("plans_by_leg") or {})
+
+    def _live_solve(
+        leg: str,
+        temp_c: float,
+        mat: str,
+        cte_ppm: float,
+        ridx: int,
+        prep_needed: bool,
+        out_dir: str,
+    ) -> Dict[str, Any]:
+        sys_name = sys_map.get(str(leg))
+        if not sys_name:
+            return {
+                "status": "FAIL",
+                "source": "real_solve",
+                "reason": f"SYSTEM_MAP_MISSING: leg '{leg}' not found in direct_cfg.system_map",
+            }
+
+        leg_plan_src = base_plans_by_leg.get(str(leg))
+        if isinstance(leg_plan_src, dict):
+            plan = json.loads(json.dumps(leg_plan_src))
+        elif isinstance(leg_plan_src, str) and os.path.isfile(leg_plan_src):
+            plan = _read_json(leg_plan_src)
+        elif base_plan_path and os.path.isfile(str(base_plan_path)):
+            plan = _read_json(str(base_plan_path))
+        else:
+            plan = {
+                "case_id": f"{leg}_T{temp_c:g}_r{ridx}",
+                "geometry": {"quarter_symmetry": bool(direct_cfg.get("quarter_symmetry", True))},
+                "materials": {"tref_c": tref_c, "body_material_map": dict(direct_cfg.get("body_map") or {}), "definitions": []},
+                "mesh": {
+                    "element_size_mm": float(direct_cfg.get("element_size_mm", 0.4)),
+                    "element_order": str(direct_cfg.get("element_order", "linear")),
+                },
+                "boundary_and_load": {"tref_c": tref_c, "temp_c": float(temp_c)},
+                "solver": {"cores": int(direct_cfg.get("cores", 4)), "large_deflection": True},
+                "metrology": {"measure_surface": str(direct_cfg.get("measure_surface", "bottom"))},
+            }
+
+        plan["case_id"] = f"{leg}_T{temp_c:g}_r{ridx}"
+        plan["system_name"] = sys_name
+        plan.setdefault("boundary_and_load", {})["temp_c"] = float(temp_c)
+        plan["boundary_and_load"]["tref_c"] = tref_c
+        override_slots = (
+            ("import_trace", "mesh", "settings", "solve", "results")
+            if prep_needed
+            else ("import_trace", "settings", "solve", "results")
+        )
+
+        try:
+            rc = int(
+                exec_fn(
+                    raw_plan=plan,
+                    out_dir=out_dir,
+                    mock=False,
+                    override_slots=override_slots,
+                    client=client,
+                )
+            )
+        except Exception as ex:
+            return {
+                "status": "FAIL",
+                "source": "real_solve",
+                "reason": f"PIPELINE_EXCEPTION: {ex}",
+                "slots_used": list(override_slots),
+            }
+
+        result_path = os.path.join(os.path.abspath(out_dir), "result.json")
+        if rc != 0:
+            fail_diag_p = os.path.join(os.path.abspath(out_dir), "fail_diag.json")
+            reason = f"PIPELINE_RC_{rc}"
+            if os.path.isfile(fail_diag_p):
+                try:
+                    fd = _read_json(fail_diag_p)
+                    reason = f"{reason}: {fd.get('failure_category') or ''} {fd.get('error') or ''}".strip()
+                except Exception:
+                    pass
+            return {"status": "FAIL", "source": "real_solve", "reason": reason, "rc": rc, "slots_used": list(override_slots)}
+
+        if not os.path.isfile(result_path):
+            return {
+                "status": "FAIL",
+                "source": "real_solve",
+                "reason": f"MISSING_RESULT_JSON: {result_path}",
+                "slots_used": list(override_slots),
+            }
+
+        res_doc = _read_json(result_path)
+        if str(res_doc.get("status")) != "PASS":
+            return {
+                "status": "FAIL",
+                "source": "real_solve",
+                "reason": f"RESULT_STATUS_{res_doc.get('status')}",
+                "slots_used": list(override_slots),
+            }
+
+        mesh_fp = res_doc.get("mesh_fingerprint") or {}
+        return {
+            "status": "PASS",
+            "source": "real_solve",
+            "uz_range_um": float(res_doc["uz_range_um"]),
+            "signed_bow_um": float(res_doc.get("signed_bow_um", 0.0)),
+            "mesh_nodes": int(mesh_fp.get("nodes", 0)),
+            "system_name": sys_name,
+            "slots_used": list(override_slots),
+            "result_json": result_path,
+        }
+
+    return _live_solve
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -877,11 +1030,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             res = client.save_project(overwrite=True)
             return bool(res.get("saved", True))
 
-        def _live_solve(leg: str, temp_c: float, mat: str, cte_ppm: float, ridx: int, prep: bool, out_dir: str) -> Dict[str, Any]:
-            raise RuntimeError(
-                f"Live solve adapter requires a geometry/plan binding for leg='{leg}', temp={temp_c}C; "
-                "pass custom solve_fn or wire warpage_pipeline.execute_warpage_plan."
-            )
+        _live_solve = build_live_solve_fn(client=client, direct_cfg=direct_cfg)
 
         summary = run_direct_study(
             project_dir=args.project,

@@ -353,6 +353,88 @@ class TestWarpageStudy(unittest.TestCase):
         entries = IL.read_interrupts_since(direct_dir, 0)
         self.assertTrue(any(e["source"] == "gui_edit" and e["op"] == "set_cte" for e in entries))
 
+    def test_build_live_solve_fn_reuse_full_slots_fail_closed_and_auto_refresh(self) -> None:
+        calls: List[Dict[str, Any]] = []
+        created_sys = {"n": 0}
+
+        class _FakeClient:
+            def create_static_structural(self, **kw: Any) -> Dict[str, Any]:
+                created_sys["n"] += 1
+                raise AssertionError("build_live_solve_fn must reuse direct_build systems!")
+
+        mode_holder = {"mode": "ok"}
+
+        def _fake_pipeline(raw_plan: Dict[str, Any], out_dir: str, mock: bool, override_slots: tuple, client: Any) -> int:
+            self.assertFalse(mock)
+            calls.append({"system_name": raw_plan["system_name"], "slots": list(override_slots), "out_dir": out_dir})
+            os.makedirs(out_dir, exist_ok=True)
+            if mode_holder["mode"] == "ok":
+                with open(os.path.join(out_dir, "result.json"), "w", encoding="utf-8") as f:
+                    json.dump({"status": "PASS", "uz_range_um": 26.4, "signed_bow_um": -23.1, "mesh_fingerprint": {"nodes": 3339}}, f)
+                return 0
+            if mode_holder["mode"] == "missing_result":
+                return 0
+            with open(os.path.join(out_dir, "fail_diag.json"), "w", encoding="utf-8") as f:
+                json.dump({"failure_category": "SOLVER_ERROR", "error": "boom"}, f)
+            return 4
+
+        dcfg = {"system_map": {"leg20": "SYS", "leg21": "SYS 1"}, "tref_c": 175.0, "cores": 4}
+        solve_fn = CD.build_live_solve_fn(_FakeClient(), dcfg, pipeline_fn=_fake_pipeline)
+
+        # 1. prep_needed=True -> full slots (skipping ed_materials)
+        r_full = solve_fn("leg20", 25.0, "EMC_A01", 12.0, 1, True, os.path.join(self.tmpdir, "lv_full"))
+        self.assertEqual(r_full["status"], "PASS")
+        self.assertEqual(r_full["source"], "real_solve")
+        self.assertEqual(r_full["mesh_nodes"], 3339)
+        self.assertEqual(r_full["slots_used"], ["import_trace", "mesh", "settings", "solve", "results"])
+        self.assertEqual(r_full["system_name"], "SYS")
+
+        # 2. prep_needed=False -> mesh reuse slots
+        r_reuse = solve_fn("leg21", 25.0, "EMC_A01", 12.0, 2, False, os.path.join(self.tmpdir, "lv_reuse"))
+        self.assertEqual(r_reuse["status"], "PASS")
+        self.assertEqual(r_reuse["slots_used"], ["import_trace", "settings", "solve", "results"])
+        self.assertEqual(r_reuse["system_name"], "SYS 1")
+
+        # 3. Missing system_map entry -> FAIL
+        r_miss_sys = solve_fn("leg99", 25.0, "EMC_A01", 12.0, 1, True, os.path.join(self.tmpdir, "lv_nosys"))
+        self.assertEqual(r_miss_sys["status"], "FAIL")
+        self.assertIn("SYSTEM_MAP_MISSING", r_miss_sys["reason"])
+
+        # 4. Pipeline rc != 0 -> FAIL (never falls back to mock)
+        mode_holder["mode"] = "rc_fail"
+        r_rc = solve_fn("leg20", 25.0, "EMC_A01", 12.0, 3, False, os.path.join(self.tmpdir, "lv_rcfail"))
+        self.assertEqual(r_rc["status"], "FAIL")
+        self.assertIn("PIPELINE_RC_4", r_rc["reason"])
+
+        # 5. Missing result.json -> FAIL
+        mode_holder["mode"] = "missing_result"
+        r_nores = solve_fn("leg20", 25.0, "EMC_A01", 12.0, 4, False, os.path.join(self.tmpdir, "lv_nores"))
+        self.assertEqual(r_nores["status"], "FAIL")
+        self.assertIn("MISSING_RESULT_JSON", r_nores["reason"])
+        self.assertEqual(created_sys["n"], 0)
+
+        # 6. Verify run_direct_study auto-calls ed_refresh_fn right after ed_set_cte_fn & charges budget once per solve
+        events: List[str] = []
+        cfg = self._base_direct_cfg()
+        cfg["cal_legs"] = ["leg20"]
+        cfg["verify_legs"] = []
+        cfg["doe_legs"] = []
+        cfg["temps_c"] = [25.0]
+        cfg["rounds_plan_ppm"] = {"25": [11.7]}
+        CD.run_direct_study(
+            self.proj,
+            cfg,
+            lambda leg, t, m, c, rnd, prep, odir: (events.append("solve"), {"status": "PASS", "uz_range_um": 26.4})[1],
+            lambda m, t, c: (events.append("set_cte"), {"updated": True})[1],
+            lambda m: cfg["baseline_snapshots"][m],
+            lambda: {"saved": True},
+            ed_refresh_fn=lambda: events.append("refresh"),
+        )
+        # First set_cte MUST be immediately followed by refresh before solve!
+        self.assertEqual(events[:3], ["set_cte", "refresh", "solve"])
+        st = O._read_json(os.path.join(self.proj, "02_state", "state.json"))
+        self.assertEqual(st["budget"]["consumed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

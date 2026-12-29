@@ -80,8 +80,42 @@ exited 0 (40s)
 
 ---
 
+### 3.4 本地 Ansys 2020 R2 新接线真机冒烟（3）`--manage-wb` + `--no-auto` + 完整 3D 产出
+测试脚本：`smoke_pipeline_wiring.py`（实测 2m23s，`exited 0`）：
+```text
+[1/4] launch_managed_wb OK: port=18080, RunWB2_pid=22084, owner_ok=yes
+[2/4] ping OK on :18080
+[3/4] execute_warpage_plan rc=0, waiting_flags_seen=['waiting_ed_materials.flag', 'waiting_import_trace.flag', 'waiting_mesh.flag', 'waiting_settings.flag', 'waiting_solve.flag', 'waiting_results.flag']
+      result.json: status=PASS, uz_range_um=62.4688, signed_bow_um=-53.9555, nodes=4000
+      artifacts: html=156460B, vtu=138408B
+[4/4] graceful_close_wb result: {'shutdown_sent': True, 'exited_gracefully': False, 'force_killed': True, 'terminated_own_pid': 22084}
+```
+注：实测印证 `bridge_server.wbjn::tool_shutdown()` 保存后只停 TCP/HUD 不自退 `RunWB2.exe`，因此 `wait_timeout_sec=3.0` 短等后安全清自己 PID 树是正确的工程取舍。
+
+### 3.5 `calib_direct.py` 实桥最小配置示例（已接通 `build_live_solve_fn`）
+```json
+{
+  "measured_source": "Shadow Moire Lab (15 samples median)",
+  "chain_head": "SYS",
+  "system_map": { "leg20": "SYS", "leg21": "SYS 1" },
+  "temps_c": [25.0],
+  "tref_c": 175.0,
+  "tol_um": 1.0,
+  "cal_legs": ["leg20"],
+  "verify_legs": [],
+  "doe_legs": ["leg21"],
+  "tunables_by_temp": { "25": "EMC_A01" },
+  "baseline_cte_ppm": { "25": 15.5 },
+  "rounds_plan_ppm": { "25": [11.7] },
+  "measured_uz_range_um": { "25": { "leg20": 26.4 } },
+  "body_map": { "Substrate": "SUB_CORE_A", "Die": "SI_DIE", "EMC": "EMC_A01" },
+  "cores": 4
+}
+```
+
 ## 4. 已知待后续接入项
-- `calib_direct.py` 的实桥 CLI 已接好 `ed_set_cte` / `ed_snapshot` / `ed_refresh` / `save`，但其 `solve_fn` 实桥分支仍需在绑定真实 `.anf` / `.scdoc` 几何与 `plan` 后对接 `warpage_pipeline.execute_warpage_plan`（当前 `--mock` 路径已完全打通）。
-- `warpage-study` 的 `phases.py`（已补 `check-evidence` / `check-materials` 轻量 CLI）、`coupling.py`、`refresh.py`、`scaffold.py` 目前为库级原语，尚未接入统一 `phases run --phase 1|2|3` 编排入口与主报告；三阶段实际编排当前走 `orchestrator.py` + `direct_build.py` + `calib_direct.py`。
+- `calib_direct.py` 实桥 `solve_fn` **已接入**（`build_live_solve_fn()`，复用 `direct_build` 系统、按 `prep_needed` 切换全槽/mesh 复用槽、失败返回 `status="FAIL"` 不回退 mock，且每次 `ed_set_cte_fn()` 后自动触发 WB 侧 `ed_refresh_fn()`）。
+- `--anf` 实桥传输分支已接线并通过离线/代码核查，但**本机无真实 `.anf` 文件，尚未做真实 `.anf` 真机导入验证**（不伪造）。
+- `warpage-study` 的 `phases.py` 保留轻量 CLI（`check-evidence` / `check-materials`），不重复包装三阶段编排（实际编排走 `orchestrator.py` + `direct_build.py` + `calib_direct.py` + `rounds.py`）；`coupling.py`、`refresh.py`、`scaffold.py` 明确标注为**仅库原语（无独立 CLI）**。
 - `--channel ws` 当前为**显式 fail-closed 拒止（`NOT_IMPLEMENTED`）**，保留同步 `bridge` 通道为主；将来大网格复现 `SendCommand` 死锁时再接入 `ws_channel.py`。
 - 真实 `.anf` 与 `material-cte-e-calc` / `measured-warpage-extract` 按计划后续按需接入。
