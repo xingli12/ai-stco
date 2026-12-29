@@ -652,8 +652,22 @@ def execute_warpage_plan(
         if mandatory_geom_pause:
             _maybe_pause("geometry", mandatory=True)
 
+        bootstrap_receipt = {
+            "slot_ok": True,
+            "slot": "bootstrap",
+            "system_name": sys_name,
+            "reused_existing_system": sys_name in existing_sys,
+            "anf_path": anf_raw or None,
+            "scdoc_path": str(geom_cfg.get("scdoc_path")) if has_scdoc else None,
+            "external_data": slot_receipts.get("external_data"),
+        }
+        slot_receipts["bootstrap"] = bootstrap_receipt
+        _write_json(os.path.join(receipts_dir, "bootstrap.json"), bootstrap_receipt)
+        print(f"[PROG] bootstrap done: system={sys_name}, anf={bool(anf_raw)}, scdoc={has_scdoc}", flush=True)
+
         if "ed_materials" in slots:
             current_slot = "ed_materials"
+            print(f"[PROG] running slot: ed_materials (system={sys_name})", flush=True)
             ed_snaps = []
             for conv_mat in plan.get("_boundary_converted_materials") or []:
                 snap = bridge.ed_upsert_material(system_name=sys_name, **conv_mat)
@@ -673,6 +687,7 @@ def execute_warpage_plan(
         ).strip()
         for s_name in mech_slots:
             current_slot = s_name
+            print(f"[PROG] running slot: {s_name} (system={sys_name})", flush=True)
             if s_name == "solve" and channel == "ws":
                 raise NotImplementedError("WS injection channel is reserved and not yet implemented; use --channel bridge.")
             if s_name == "solve":
@@ -825,7 +840,15 @@ def execute_warpage_plan(
     finally:
         if owns_wb and wb_proc_record is not None:
             import wb_lifecycle as WBL
-            WBL.graceful_close_wb(bridge, proc_record=wb_proc_record, save_before_close=True, kill_own_tree=True)
+            close_res = WBL.graceful_close_wb(bridge, proc_record=wb_proc_record, save_before_close=True, kill_own_tree=True)
+            _write_json(os.path.join(out_dir_abs, "close_report.json"), close_res)
+            print(
+                f"[CLOSE] shutdown_sent={close_res.get('shutdown_sent')} "
+                f"exited_gracefully={close_res.get('exited_gracefully')} "
+                f"force_killed={close_res.get('force_killed')} "
+                f"terminated_own_pid={close_res.get('terminated_own_pid')}",
+                flush=True,
+            )
 
     # Post-solve fail-closed verification & metrics assembly
     it_data = slot_receipts.get("import_trace") or {}

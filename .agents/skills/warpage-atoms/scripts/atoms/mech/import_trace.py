@@ -47,10 +47,31 @@ def _run_slot(cfg):
                 coords = []
                 for (_, b) in bodies:
                     for f in b.GetGeoBody().Faces:
-                        bb = f.BoundingBox
-                        cmin = float(bb[axis_idx])
-                        cmax = float(bb[axis_idx + 3])
-                        coords.append((f.Id, cmin, cmax))
+                        cmin = None
+                        cmax = None
+                        # Ansys 2020 R2 GeoFaceWrapper has no .BoundingBox; prefer .Vertices, fallback .Centroid/.BoundingBox
+                        if hasattr(f, "Vertices") and f.Vertices:
+                            vals = []
+                            for v in f.Vertices:
+                                if axis_idx == 0:
+                                    vals.append(float(v.X))
+                                elif axis_idx == 1:
+                                    vals.append(float(v.Y))
+                                else:
+                                    vals.append(float(v.Z))
+                            if vals:
+                                cmin = min(vals)
+                                cmax = max(vals)
+                        if cmin is None and hasattr(f, "BoundingBox"):
+                            bb = f.BoundingBox
+                            cmin = float(bb[axis_idx])
+                            cmax = float(bb[axis_idx + 3])
+                        if cmin is None and hasattr(f, "Centroid"):
+                            cen = f.Centroid
+                            cmin = float(cen[axis_idx])
+                            cmax = cmin
+                        if cmin is not None and cmax is not None:
+                            coords.append((f.Id, cmin, cmax))
                 if coords:
                     amin = min(c[1] for c in coords)
                     amax = max(c[2] for c in coords)
@@ -66,15 +87,21 @@ def _run_slot(cfg):
             fs.Location = loc
             sym_applied.append(fs.Name)
 
-    # 3. Optional Imported Trace triggering if Imported Load group exists
+    # 3. Optional Imported Trace triggering (scan both Model.Children and analysis.Children)
     trace_status = "SKIPPED_NO_TRACE"
-    for child in Model.Children:
-        if "Imported" in str(child.GetType().Name):
-            try:
-                child.ImportLoad()
-                trace_status = "IMPORTED"
-            except Exception as ex:
-                trace_status = "TRACE_IMPORT_ERROR:" + str(ex)
+    trace_candidates = list(Model.Children) + list(analysis.Children)
+    for child in trace_candidates:
+        tname = str(child.GetType().Name)
+        cname = str(getattr(child, "Name", ""))
+        if ("Imported" in tname) or ("Imported" in cname) or ("ExternalData" in tname):
+            if hasattr(child, "ImportLoad"):
+                try:
+                    child.ImportLoad()
+                    trace_status = "IMPORTED"
+                except Exception as ex:
+                    trace_status = "TRACE_IMPORT_ERROR:" + str(ex)
+            elif trace_status == "SKIPPED_NO_TRACE":
+                trace_status = "FOUND_NO_IMPORTLOAD:" + tname
 
     # 4. Body material assignment & strict 4-state readback audit
     body_map = mats.get("body_map") or {}
