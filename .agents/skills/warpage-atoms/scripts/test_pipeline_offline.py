@@ -669,6 +669,51 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         self.assertIsNotNone(r8.get("hpc_precheck"))
         self.assertEqual(r8["wbpj_path"], os.path.join(out_pre, "p.wbpj"))
 
+    def test_hpc_precheck_multi_server_timeout_and_first_responding(self) -> None:
+        import subprocess
+
+        # 1. First server times out, second server has 10 issued / 2 in use (avail=8) -> approves 8!
+        def _srv1_timeout_srv2_ok(feature: str, server: str) -> str:
+            if server == "1055@bad_srv":
+                raise subprocess.TimeoutExpired(cmd=["lmutil"], timeout=10)
+            return "Users of anshpc:  (Total of 10 licenses issued;  Total of 2 licenses in use)"
+
+        r_ok = WP.probe_hpc_licenses(
+            8,
+            lmstat_fn=_srv1_timeout_srv2_ok,
+            servers=["1055@bad_srv", "1055@good_srv"],
+        )
+        self.assertFalse(r_ok["downgraded"])
+        self.assertEqual(r_ok["approved_cores"], 8)
+        self.assertEqual(r_ok["selected_server"], "1055@good_srv")
+        self.assertEqual(r_ok["policy"], "first_responding")
+        self.assertEqual([s["status"] for s in r_ok["servers_tried"]], ["timeout", "parse_ok"])
+
+        # 2. All servers time out -> downgraded to 4, reason contains server names & timeout
+        def _all_timeout(feature: str, server: str) -> str:
+            raise subprocess.TimeoutExpired(cmd=["lmutil"], timeout=10)
+
+        r_to = WP.probe_hpc_licenses(
+            8,
+            lmstat_fn=_all_timeout,
+            servers=["1055@srv_a", "1055@srv_b"],
+        )
+        self.assertTrue(r_to["downgraded"])
+        self.assertEqual(r_to["approved_cores"], 4)
+        self.assertIn("1055@srv_a:timeout", r_to["reason"])
+        self.assertIn("1055@srv_b:timeout", r_to["reason"])
+
+        # 3. Multiple servers respond -> first_responding policy selects first server
+        def _both_ok(feature: str, server: str) -> str:
+            if server == "1055@first":
+                return "Users of anshpc:  (Total of 12 licenses issued;  Total of 4 licenses in use)"
+            return "Users of anshpc:  (Total of 20 licenses issued;  Total of 0 licenses in use)"
+
+        r_both = WP.probe_hpc_licenses(8, lmstat_fn=_both_ok, servers=["1055@first", "1055@second"])
+        self.assertEqual(r_both["selected_server"], "1055@first")
+        self.assertEqual(r_both["available"], 8)
+        self.assertEqual(len(r_both["servers_tried"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

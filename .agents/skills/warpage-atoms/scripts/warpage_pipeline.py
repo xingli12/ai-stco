@@ -212,71 +212,140 @@ def resolve_lmutil_exe() -> Optional[str]:
     return None
 
 
+def _parse_license_servers(env_value: Optional[str] = None) -> List[Optional[str]]:
+    """Split ANSYSLMD_LICENSE_FILE into ordered deduplicated server entries."""
+    raw = env_value if env_value is not None else os.environ.get("ANSYSLMD_LICENSE_FILE", "")
+    raw = str(raw or "").strip()
+    if not raw:
+        return [None]
+    parts = [p.strip() for p in raw.split(";") if p.strip()]
+    seen = set()
+    out: List[Optional[str]] = []
+    for p in parts:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out or [None]
+
+
 def probe_hpc_licenses(
     requested_cores: int,
     lmstat_fn: Optional[Any] = None,
     feature: str = "anshpc",
+    servers: Optional[Sequence[Optional[str]]] = None,
+    per_server_timeout_s: float = 10.0,
+    deadline_s: float = 30.0,
 ) -> Dict[str, Any]:
     """
     Fail-closed HPC license precheck when requested_cores > 4 (1 core = 1 anshpc license).
-    If issued - in_use >= requested_cores -> approve requested_cores.
-    If insufficient or probe fails -> fall back to 4 cores (authoritative retry still uses solve.out).
+    Probes license servers ONE BY ONE using `lmutil lmstat -c <server> -f <feature>`
+    (faster than `-a` full dump), stopping at the first responding server with valid feature counts
+    (policy='first_responding'). Falls back to 4 cores on insufficient licenses or all timeouts.
     """
+    import inspect
     import re
 
     req = int(requested_cores)
     if req <= 4:
         return {"checked": False, "requested_cores": req, "approved_cores": req, "downgraded": False}
 
-    raw_out = ""
     lmutil_exe: Optional[str] = None
-    try:
-        if lmstat_fn is not None:
-            raw_out = str(lmstat_fn(feature))
-        else:
-            lmutil_exe = resolve_lmutil_exe()
-            if not lmutil_exe:
-                return {
-                    "checked": True,
-                    "requested_cores": req,
-                    "approved_cores": 4,
-                    "downgraded": True,
-                    "reason": "LMUTIL_NOT_FOUND",
-                }
-            res = subprocess.run(
-                [lmutil_exe, "lmstat", "-a", "-f", feature],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            raw_out = (res.stdout or "") + "\n" + (res.stderr or "")
-    except Exception as ex:
-        return {
-            "checked": True,
-            "requested_cores": req,
-            "approved_cores": 4,
-            "downgraded": True,
-            "lmutil_exe": lmutil_exe,
-            "reason": f"PRECHECK_FAILED_FAIL_CLOSED: {ex}",
-        }
+    if lmstat_fn is None:
+        lmutil_exe = resolve_lmutil_exe()
+        if not lmutil_exe:
+            return {
+                "checked": True,
+                "requested_cores": req,
+                "approved_cores": 4,
+                "downgraded": True,
+                "policy": "first_responding",
+                "servers_tried": [],
+                "reason": "LMUTIL_NOT_FOUND",
+            }
 
-    m = re.search(
+    srv_list = list(servers) if servers is not None else _parse_license_servers()
+    # Support legacy 1-arg lmstat_fn(feature) as well as 2-arg lmstat_fn(feature, server)
+    takes_server = False
+    if lmstat_fn is not None:
+        try:
+            sig = inspect.signature(lmstat_fn)
+            pos_params = [
+                p for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            takes_server = has_varargs or len(pos_params) >= 2
+        except Exception:
+            takes_server = False
+
+    pat = re.compile(
         rf"Users of\s+{re.escape(feature)}\s*:\s*\(\s*Total of\s+(\d+)\s+licenses?\s+issued;\s*Total of\s+(\d+)\s+licenses?\s+in use\s*\)",
-        raw_out,
         re.IGNORECASE,
     )
-    if not m:
+    deadline = time.time() + max(0.5, float(deadline_s))
+    servers_tried: List[Dict[str, Any]] = []
+    selected: Optional[Dict[str, Any]] = None
+
+    for srv in srv_list:
+        rem = deadline - time.time()
+        if rem <= 0.0:
+            servers_tried.append({"server": srv or "<default>", "status": "deadline_exceeded"})
+            break
+        eff_timeout = min(float(per_server_timeout_s), rem)
+        srv_label = srv or "<default>"
+        try:
+            if lmstat_fn is not None:
+                raw_out = str(lmstat_fn(feature, srv) if takes_server else lmstat_fn(feature))
+            else:
+                cmd = [str(lmutil_exe), "lmstat"]
+                if srv:
+                    cmd.extend(["-c", str(srv)])
+                cmd.extend(["-f", feature])
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=eff_timeout)
+                raw_out = (res.stdout or "") + "\n" + (res.stderr or "")
+        except subprocess.TimeoutExpired:
+            servers_tried.append({"server": srv_label, "status": "timeout", "timeout_s": round(eff_timeout, 2)})
+            continue
+        except Exception as ex:
+            servers_tried.append({"server": srv_label, "status": "error", "detail": str(ex)})
+            continue
+
+        m = pat.search(raw_out)
+        if not m:
+            servers_tried.append({"server": srv_label, "status": "no_anshpc"})
+            continue
+
+        issued = int(m.group(1))
+        in_use = int(m.group(2))
+        avail = max(0, issued - in_use)
+        rec = {
+            "server": srv_label,
+            "status": "parse_ok",
+            "issued": issued,
+            "in_use": in_use,
+            "available": avail,
+        }
+        servers_tried.append(rec)
+        selected = rec
+        break
+
+    if selected is None:
+        summary = ", ".join(f"{s['server']}:{s['status']}" for s in servers_tried) or "none"
         return {
             "checked": True,
             "requested_cores": req,
             "approved_cores": 4,
             "downgraded": True,
-            "reason": "PRECHECK_PARSE_FAILED_FAIL_CLOSED",
+            "policy": "first_responding",
+            "lmutil_exe": lmutil_exe,
+            "selected_server": None,
+            "servers_tried": servers_tried,
+            "reason": f"PRECHECK_FAILED_FAIL_CLOSED ({summary})",
         }
 
-    issued = int(m.group(1))
-    in_use = int(m.group(2))
-    avail = max(0, issued - in_use)
+    issued = selected["issued"]
+    in_use = selected["in_use"]
+    avail = selected["available"]
     if avail >= req:
         return {
             "checked": True,
@@ -286,6 +355,10 @@ def probe_hpc_licenses(
             "in_use": in_use,
             "available": avail,
             "downgraded": False,
+            "policy": "first_responding",
+            "lmutil_exe": lmutil_exe,
+            "selected_server": selected["server"],
+            "servers_tried": servers_tried,
         }
     return {
         "checked": True,
@@ -295,7 +368,11 @@ def probe_hpc_licenses(
         "in_use": in_use,
         "available": avail,
         "downgraded": True,
-        "reason": f"INSUFFICIENT_ANSHPC_PRECHECK: need={req}, avail={avail}",
+        "policy": "first_responding",
+        "lmutil_exe": lmutil_exe,
+        "selected_server": selected["server"],
+        "servers_tried": servers_tried,
+        "reason": f"INSUFFICIENT_ANSHPC_PRECHECK ({selected['server']}): need={req}, avail={avail}",
     }
 
 
@@ -804,7 +881,12 @@ def execute_warpage_plan(
             if s_name == "solve":
                 req_c_pre = int((plan.get("solver") or {}).get("cores", 4))
                 if req_c_pre > 4 and bool((plan.get("solver") or {}).get("hpc_precheck", True)):
-                    pre_res = probe_hpc_licenses(req_c_pre)
+                    srv_cfg = plan.get("solver") or {}
+                    pre_res = probe_hpc_licenses(
+                        req_c_pre,
+                        per_server_timeout_s=float(srv_cfg.get("hpc_lmstat_timeout_s", 10.0)),
+                        deadline_s=float(srv_cfg.get("hpc_precheck_deadline_s", 30.0)),
+                    )
                     slot_receipts["hpc_precheck"] = pre_res
                     _write_json(os.path.join(receipts_dir, "hpc_precheck.json"), pre_res)
                     if pre_res.get("downgraded"):
