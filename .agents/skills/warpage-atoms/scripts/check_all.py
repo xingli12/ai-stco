@@ -30,6 +30,7 @@ SELF_TESTS: List[Tuple[str, List[str]]] = [
     ("viewer_3d.py", ["--self-test"]),
     ("cases_build.py", ["--self-test"]),
     ("wb_lifecycle.py", ["--self-test"]),
+    ("wb_atoms.py", ["--self-test"]),
     ("gen_registry.py", ["--self-test"]),
     ("atom_runner.py", ["--self-test"]),
     ("warpage_pipeline.py", ["--self-test"]),

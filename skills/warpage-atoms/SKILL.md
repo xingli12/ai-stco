@@ -17,3 +17,9 @@ description: Use when running a single Ansys 2020 R2 package warpage simulation,
 3. **Preflight 拒止**：执行 `python -X utf8 scripts/atom_runner.py --plan plan.json --run-dir <dir> --dry-run`，拦截未知原子、越界参数、乱序插槽、对象句柄及非 ASCII 参数。
 4. **执行与产物**：运行 `warpage_pipeline.py --atoms-plan ... --out-dir ... [--mock]`，自动产出 `result.json`、`warpage_3d.html`（离线 WebGL，含 XYZ 坐标轴、Max/Min 标点、Z 轴爆炸图）、`warpage_3d.vtu` 与 4 视角 Mechanical PNG。
 5. **桥安全开关**：`ANSYS_BRIDGE_ALLOW_CUSTOM_EXEC` 默认 `"1"`（仅绑定 `127.0.0.1`）；高安全环境可设 `ANSYS_BRIDGE_ALLOW_CUSTOM_EXEC=0` 禁用 `exec_custom_script`（`calib_direct` 的 WB 侧 `refresh_models` 走专用 action，不受影响），并配合 `ANSYS_BRIDGE_TOKEN` 启用请求鉴权。
+6. **生命周期与全栈原子 CLI（`wb_atoms.py`，33 个子命令）**：
+   - 生命周期：`open-wb` / `close-wb` / `status` / `inspect` / `open-project` / `save-project` / `refresh-models` / `open-mech` / `close-mech` / `hold-ai` / `reset-project` / `check-flags`
+   - SpaceClaim：`build-sip-1q` / `import-geom` / `close-sc`
+   - Engineering Data：`list-materials` / `get-material` / `set-cte` / `upsert-material` / `delete-material` / `share-ed-chain` / `export-xml` / `import-xml`
+   - Mechanical / 拓扑 / HUD：`inspect-mech` / `run-atomic-op` / `create-ss` / `create-ed-anf` / `link-ed-to-model` / `hud-status` / `hud-continue`
+   - 零许可诊断：`hpc-precheck` / `read-solve-out` / `fit-surface`
