@@ -42,6 +42,14 @@ def load_registry() -> Dict[str, Any]:
         return json.load(f)
 
 
+FORBIDDEN_IN_PLAN_ATOMS = frozenset({
+    "wb_open_project",
+    "wb_save_project",
+    "wb_close_mechanical",
+    "wb_shutdown",
+})
+
+
 def preflight_atom_plan(
     plan: Dict[str, Any],
     run_dir: Optional[str] = None,
@@ -86,6 +94,11 @@ def preflight_atom_plan(
                 errors.append(f"INVALID_STEP[{i}]: must be an object.")
                 continue
             atom_name = str(st.get("atom") or "")
+            if atom_name in FORBIDDEN_IN_PLAN_ATOMS:
+                errors.append(
+                    f"LIFECYCLE_ATOM_FORBIDDEN_IN_PLAN: step[{i}] '{atom_name}' is a lifecycle command and cannot appear in plan.steps."
+                )
+                continue
             if atom_name not in atoms_meta:
                 errors.append(f"UNKNOWN_ATOM: step[{i}] references unknown atom '{atom_name}'.")
                 continue
@@ -181,6 +194,7 @@ def _self_test() -> int:
     # Reject unknown atom, out-of-range cores (>12), out-of-order slot, object handle, non-ASCII run_dir
     bad_plan = {
         "steps": [
+            {"atom": "wb_shutdown", "params": {}},
             {"atom": "solve", "params": {}},
             {"atom": "mesh", "params": {"element_size_mm": -1.0}},
             {"atom": "settings", "params": {"temp_c": 25.0, "cores": 16}},
@@ -190,7 +204,7 @@ def _self_test() -> int:
     ok2, errs2 = preflight_atom_plan(bad_plan, run_dir=r"C:\运行目录\case01")
     assert not ok2
     joined = " | ".join(errs2)
-    for code in ("NON_ASCII_RUN_DIR", "OBJ_PARAM_IN_PLAN", "SLOT_OUT_OF_ORDER", "PARAM_OUT_OF_RANGE", "UNKNOWN_ATOM"):
+    for code in ("NON_ASCII_RUN_DIR", "OBJ_PARAM_IN_PLAN", "LIFECYCLE_ATOM_FORBIDDEN_IN_PLAN", "SLOT_OUT_OF_ORDER", "PARAM_OUT_OF_RANGE", "UNKNOWN_ATOM"):
         assert code in joined, f"Missing {code} in {errs2}"
     print("[PASS] atom_runner self-test")
     return 0

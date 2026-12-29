@@ -19,6 +19,7 @@ import datetime as dt
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -750,6 +751,8 @@ def execute_warpage_plan(
                 sv = bridge.save_project(wbpj_path=managed_wbpj, overwrite=True)
                 wbpj_hint = str((sv or {}).get("wbpj_path") or managed_wbpj)
                 plan["wbpj_path"] = wbpj_hint
+                request_record["wbpj_path"] = wbpj_hint
+                _write_json(os.path.join(out_dir_abs, "request_plan.json"), request_record)
             except Exception:
                 pass
 
@@ -803,6 +806,7 @@ def execute_warpage_plan(
                 if req_c_pre > 4 and bool((plan.get("solver") or {}).get("hpc_precheck", True)):
                     pre_res = probe_hpc_licenses(req_c_pre)
                     slot_receipts["hpc_precheck"] = pre_res
+                    _write_json(os.path.join(receipts_dir, "hpc_precheck.json"), pre_res)
                     if pre_res.get("downgraded"):
                         plan.setdefault("solver", {}).update({"cores": int(pre_res["approved_cores"])})
                         if pre_res.get("available") is not None:
@@ -1085,6 +1089,8 @@ def execute_warpage_plan(
         },
         "material_audit": {"verdict": mat_verdict, "status": mat_status},
         "health_check": health,
+        "wbpj_path": plan.get("wbpj_path") or wbpj_hint or None,
+        "hpc_precheck": slot_receipts.get("hpc_precheck"),
         "visual_artifacts": {
             "html_3d": html_3d_path,
             "vtu_3d": vtu_3d_path,
@@ -1097,15 +1103,53 @@ def execute_warpage_plan(
     return EXIT_OK if overall_status == "PASS" else EXIT_MODEL_AUDIT_FAIL
 
 
+def diagnose_failure(error_msg: str, slot: str = "") -> Dict[str, Any]:
+    """Lightweight failure pattern matcher returning category & suggested fixes (L.2)."""
+    low = str(error_msg or "").lower()
+    if any(k in low for k in _HPC_CORE_KEYWORDS) or "not enough" in low and "hpc" in low:
+        return {
+            "category": "HPC_CORES",
+            "suggested_fixes": ["Reduce solver.cores to max(4, min(cur, avail)).", "Enable --autofix on for one-shot core fallback."],
+        }
+    if any(k in low for k in _LICENSE_KEYWORDS):
+        return {
+            "category": "BLOCKED_LICENSE",
+            "suggested_fixes": ["Verify license server availability (lmstat). Do NOT blind-retry or charge budget."],
+        }
+    if "geofacewrapper" in low or "symmetry" in low or "geometry" in low or "scdoc" in low:
+        return {
+            "category": "GEOMETRY_OR_NS",
+            "suggested_fixes": ["Ensure ShareTopology=Share and NS_SymX/NS_SymY/NS_BottomSurface exist, or check face geometry APIs."],
+        }
+    if "mesh" in low or "zero nodes" in low or "element" in low:
+        return {
+            "category": "MESH_ERROR",
+            "suggested_fixes": ["Adjust mesh.element_size_mm or element_order (linear/quadratic) and re-run mesh slot."],
+        }
+    if "material" in low or "body_map" in low or "mismatch" in low:
+        return {
+            "category": "MATERIAL_AUDIT",
+            "suggested_fixes": ["Verify materials.body_map / layer_materials match Mechanical body names exactly."],
+        }
+    if "zero" in low and "warpage" in low:
+        return {
+            "category": "ZERO_WARPAGE",
+            "suggested_fixes": ["Check temp_c != tref_c, non-zero CTE difference, and WB-side Model.Refresh() after ED edits."],
+        }
+    return {
+        "category": "SOLVER_OR_SLOT_ERROR",
+        "suggested_fixes": ["Inspect fail_diag.json, solve.out, and Mechanical log.", "Adjust parameters and re-run in a new directory."],
+    }
+
+
 def write_ai_context(out_dir: str, slot: str, error: str, suggestions: Optional[List[str]] = None) -> str:
     """Write structured ai_context.json alongside fail_diag.json for user/agent triage."""
+    diag = diagnose_failure(error, slot=slot)
     payload = {
         "failed_slot": slot,
         "error": error,
-        "recommended_actions": suggestions or [
-            "Inspect fail_diag.json and Mechanical log.",
-            "Adjust parameters (cores/mesh/CTE) and re-run in a new immutable run directory, or take over in GUI.",
-        ],
+        "failure_category": diag["category"],
+        "recommended_actions": suggestions or diag["suggested_fixes"],
         "timestamp_utc": _utc_now_iso(),
     }
     path = os.path.join(out_dir, "ai_context.json")
@@ -1199,6 +1243,9 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
     parser.add_argument("--manual-geometry", action="store_true", help="Skip auto geometry and wait at mandatory geometry pause.")
     parser.add_argument("--resume", action="store_true", help="Resume an incomplete/failed run directory from checkpoint_manifest.json.")
     parser.add_argument("--dd-scope", choices=["bottom", "top", "all"], default=None, help="Override measurement surface / diagnostic scope.")
+    parser.add_argument("--trace-mat", default=None, help="Optional trace material name (e.g. Copper).")
+    parser.add_argument("--clim-min", type=float, default=None, help="Optional contour legend lower bound (um).")
+    parser.add_argument("--clim-max", type=float, default=None, help="Optional contour legend upper bound (um).")
     parser.add_argument("--unit", choices=["um", "mm"], default="um", help="Display unit (internal contract always stores um).")
     parser.add_argument("--mesh-element-size", type=float, default=None, help="Override mesh element size (mm).")
     parser.add_argument("--mesh-element-order", choices=["linear", "quadratic"], default=None, help="Override mesh element order.")
@@ -1241,9 +1288,17 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
         if args.cores < 1 or args.cores > 12:
             sys.stderr.write(f"[FAIL] --cores must be in 1..12, got {args.cores}\n")
             return EXIT_CONTRACT_ERROR
-        raw_plan.setdefault("solve", {})["cores"] = int(args.cores)
+        raw_plan.setdefault("solver", {})["cores"] = int(args.cores)
     if args.dd_scope in ("bottom", "top"):
-        raw_plan.setdefault("results", {})["measure_surface"] = args.dd_scope
+        raw_plan.setdefault("metrology", {})["measure_surface"] = args.dd_scope
+    if args.trace_mat:
+        raw_plan.setdefault("materials", {})["trace_material"] = str(args.trace_mat)
+    if args.clim_min is not None or args.clim_max is not None:
+        metro_blk = raw_plan.setdefault("metrology", {})
+        if args.clim_min is not None:
+            metro_blk["clim_min_um"] = float(args.clim_min)
+        if args.clim_max is not None:
+            metro_blk["clim_max_um"] = float(args.clim_max)
     raw_plan.setdefault("solve", {})["channel"] = args.channel
     raw_plan.setdefault("lifecycle", {})["mode"] = args.mode
 

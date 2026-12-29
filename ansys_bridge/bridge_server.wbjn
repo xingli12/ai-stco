@@ -90,6 +90,7 @@ def json_dumps(data_obj):
 BRIDGE_HOST = os.environ.get("ANSYS_BRIDGE_HOST", "0.0.0.0")
 BRIDGE_PORT = int(os.environ.get("ANSYS_BRIDGE_PORT", "18080"))
 BRIDGE_TOKEN = os.environ.get("ANSYS_BRIDGE_TOKEN", "").strip()
+ALLOW_CUSTOM_EXEC = os.environ.get("ANSYS_BRIDGE_ALLOW_CUSTOM_EXEC", "1").strip() != "0"
 IPC_TEMP_DIR = Path.Combine(Path.GetTempPath(), "ansys_2020r2_ai_bridge")
 if not os.path.exists(IPC_TEMP_DIR):
     os.makedirs(IPC_TEMP_DIR)
@@ -1259,8 +1260,10 @@ File.WriteAllText(r"{OUT}", JavaScriptSerializer().Serialize(payload), Encoding.
 def tool_exec_custom_script(params):
     """
     Escape hatch for advanced AI commands: execute custom code in Workbench,
-    SpaceClaim, or Mechanical on the UI thread.
+    SpaceClaim, or Mechanical on the UI thread (gated by ALLOW_CUSTOM_EXEC).
     """
+    if not ALLOW_CUSTOM_EXEC:
+        raise RuntimeError("CUSTOM_EXEC_DISABLED: set ANSYS_BRIDGE_ALLOW_CUSTOM_EXEC=1 to allow exec_custom_script.")
     target = params.get("target", "workbench").lower()
     code = params.get("code", "")
     if not code:

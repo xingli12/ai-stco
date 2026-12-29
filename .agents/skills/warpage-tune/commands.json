@@ -7,164 +7,290 @@
   },
   "commands": {
     "session_status": {
-      "aliases": ["状态", "当前状态", "看状态", "inspect"],
+      "aliases": [
+        "状态",
+        "当前状态",
+        "看状态",
+        "inspect"
+      ],
       "channel": "bridge",
       "attach_tier": "always",
       "invalidation_scope": null,
       "read_only": true,
-      "cascade_hint": "只读，不影响当前标定或求解。"
+      "cascade_hint": "只读，不影响当前标定或求解。",
+      "status": "live_verified",
+      "readback": "direct bridge inspect_project readback"
     },
     "list_materials": {
-      "aliases": ["材料列表", "有哪些材料", "看材料"],
+      "aliases": [
+        "材料列表",
+        "有哪些材料",
+        "看材料"
+      ],
       "channel": "bridge",
       "attach_tier": "always",
       "invalidation_scope": null,
       "read_only": true,
-      "cascade_hint": "只读。"
+      "cascade_hint": "只读。",
+      "status": "live_verified",
+      "readback": "direct ED GetMaterials readback"
     },
     "get_cte_table": {
-      "aliases": ["查CTE", "看CTE", "材料参数", "get-material"],
+      "aliases": [
+        "查CTE",
+        "看CTE",
+        "材料参数",
+        "get-material"
+      ],
       "channel": "bridge",
       "attach_tier": "always",
       "invalidation_scope": null,
       "read_only": true,
-      "cascade_hint": "只读，回读同时显示 ppm/℃ 与 1/℃。"
+      "cascade_hint": "只读，回读同时显示 ppm/℃ 与 1/℃。",
+      "status": "live_verified",
+      "readback": "direct ED GetData readback (ppm/C + 1/C)"
     },
     "set_cte": {
-      "aliases": ["改CTE", "调CTE", "设置CTE"],
+      "aliases": [
+        "改CTE",
+        "调CTE",
+        "设置CTE"
+      ],
       "channel": "bridge",
       "attach_tier": "always",
       "invalidation_scope": "cte",
       "read_only": false,
-      "params": {"material_name": "str", "temp_c": "float", "cte_ppm": "float"},
-      "cascade_hint": "数学写：修改后需 WB 侧 Model.Refresh() 并重新求解才生效；在飞轮次将触发重跑。"
+      "params": {
+        "material_name": "str",
+        "temp_c": "float",
+        "cte_ppm": "float"
+      },
+      "cascade_hint": "数学写：修改后需 WB 侧 Model.Refresh() 并重新求解才生效；在飞轮次将触发重跑。",
+      "status": "live_verified",
+      "readback": "ED readback after set_cte + WB Model.Refresh()"
     },
     "switch_leg": {
-      "aliases": ["切leg", "切换系统", "换leg"],
+      "aliases": [
+        "切leg",
+        "切换系统",
+        "换leg"
+      ],
       "channel": "session",
       "attach_tier": "forbidden",
       "invalidation_scope": null,
       "read_only": false,
-      "cascade_hint": "attach 模式下严禁切换 leg（避免无头双开 Mechanical）。"
+      "cascade_hint": "attach 模式下严禁切换 leg（避免无头双开 Mechanical）。",
+      "status": "mock_and_ledger",
+      "readback": "session active_leg updated (forbidden in attach)"
     },
     "set_env_temp": {
-      "aliases": ["改环境温度", "改工况温度", "改载荷温度"],
+      "aliases": [
+        "改环境温度",
+        "改工况温度",
+        "改载荷温度"
+      ],
       "channel": "mech",
       "attach_tier": "paused_only",
       "invalidation_scope": "cte",
       "read_only": false,
-      "params": {"temp_c": "float"},
+      "params": {
+        "temp_c": "float"
+      },
       "disambiguation": "仅修改工况载荷温度 temp_c，严禁与 Tref 或 CTE 表温度点混用。",
-      "cascade_hint": "数学写：需重新求解。"
+      "cascade_hint": "数学写：需重新求解。",
+      "status": "mock_and_ledger",
+      "readback": "written to ledger/interrupts; applied at next settings gate"
     },
     "set_cores": {
-      "aliases": ["改核数", "降核", "核数"],
+      "aliases": [
+        "改核数",
+        "降核",
+        "核数"
+      ],
       "channel": "mech",
       "attach_tier": "paused_only",
       "invalidation_scope": null,
       "read_only": false,
-      "params": {"cores": "int(1..12)"},
-      "cascade_hint": "非数学写：不失效标定轮，下一 settings 门生效，上限 12 核。"
+      "params": {
+        "cores": "int(1..12)"
+      },
+      "cascade_hint": "非数学写：不失效标定轮，下一 settings 门生效，上限 12 核。",
+      "status": "mock_and_ledger",
+      "readback": "non-math write; applied at next settings gate (1..12)"
     },
     "set_dd_scope": {
-      "aliases": ["改测量面", "底面", "顶面", "改scope"],
+      "aliases": [
+        "改测量面",
+        "底面",
+        "顶面",
+        "改scope"
+      ],
       "channel": "mech",
       "attach_tier": "paused_only",
       "invalidation_scope": "post",
       "read_only": false,
-      "params": {"scope": "bottom|top|all"},
-      "cascade_hint": "后处理范围变更：需重抽 results。"
+      "params": {
+        "scope": "bottom|top|all"
+      },
+      "cascade_hint": "后处理范围变更：需重抽 results。",
+      "status": "mock_and_ledger",
+      "readback": "post scope override; re-extract results to verify"
     },
     "set_body_material": {
-      "aliases": ["改体材料", "重新赋材", "赋材料"],
+      "aliases": [
+        "改体材料",
+        "重新赋材",
+        "赋材料"
+      ],
       "channel": "mech",
       "attach_tier": "paused_only",
       "invalidation_scope": "prep",
       "read_only": false,
-      "params": {"body_name": "str", "material_name": "str"},
-      "cascade_hint": "前处理变更：清空 _prepped_legs，需重新准备与求解。"
+      "params": {
+        "body_name": "str",
+        "material_name": "str"
+      },
+      "cascade_hint": "前处理变更：清空 _prepped_legs，需重新准备与求解。",
+      "status": "mock_and_ledger",
+      "readback": "clears _prepped_legs; 4-state readback in import_trace"
     },
     "set_mesh_size": {
-      "aliases": ["改网格尺寸", "加密网格", "网格大小"],
+      "aliases": [
+        "改网格尺寸",
+        "加密网格",
+        "网格大小"
+      ],
       "channel": "mech",
       "attach_tier": "paused_only",
       "invalidation_scope": "mesh",
       "read_only": false,
-      "params": {"element_size_mm": "float(0.05..5.0)"},
+      "params": {
+        "element_size_mm": "float(0.05..5.0)"
+      },
       "disambiguation": "默认单位 mm，输入如 40um 自动换算 0.04mm 并回读确认。",
-      "cascade_hint": "网格变更：清空 _prepped_legs，需重画网格并重新求解。"
+      "cascade_hint": "网格变更：清空 _prepped_legs，需重画网格并重新求解。",
+      "status": "mock_and_ledger",
+      "readback": "clears _prepped_legs; verify mesh_nodes after regen"
     },
     "regen_mesh": {
-      "aliases": ["重画网格", "重新生成网格"],
+      "aliases": [
+        "重画网格",
+        "重新生成网格"
+      ],
       "channel": "mech",
       "attach_tier": "paused_only",
       "invalidation_scope": "mesh",
       "read_only": false,
-      "cascade_hint": "网格变更：清空 _prepped_legs，需重新求解。"
+      "cascade_hint": "网格变更：清空 _prepped_legs，需重新求解。",
+      "status": "mock_and_ledger",
+      "readback": "clears _prepped_legs; returns mesh_nodes"
     },
     "solve": {
-      "aliases": ["求解", "重算"],
+      "aliases": [
+        "求解",
+        "重算"
+      ],
       "channel": "mech",
       "attach_tier": "forbidden",
       "invalidation_scope": null,
       "read_only": false,
-      "cascade_hint": "attach 模式下严禁手动触发求解（由主线调度）。"
+      "cascade_hint": "attach 模式下严禁手动触发求解（由主线调度）。",
+      "status": "mock_and_ledger",
+      "readback": "triggers solve (forbidden in attach)"
     },
     "read_result": {
-      "aliases": ["读结果", "看翘曲", "看UZ"],
+      "aliases": [
+        "读结果",
+        "看翘曲",
+        "看UZ"
+      ],
       "channel": "mech",
       "attach_tier": "forbidden",
       "invalidation_scope": null,
       "read_only": true,
-      "cascade_hint": "attach 模式下禁止抢占 Mechanical 读结果。"
+      "cascade_hint": "attach 模式下禁止抢占 Mechanical 读结果。",
+      "status": "mock_and_ledger",
+      "readback": "reads result (forbidden in attach)"
     },
     "save_mech": {
-      "aliases": ["保存Mechanical", "存模型"],
+      "aliases": [
+        "保存Mechanical",
+        "存模型"
+      ],
       "channel": "mech",
       "attach_tier": "always",
       "invalidation_scope": null,
       "read_only": false,
-      "cascade_hint": "无数学影响。"
+      "cascade_hint": "无数学影响。",
+      "status": "mock_and_ledger",
+      "readback": "saves active Mechanical database"
     },
     "save_wbpj": {
-      "aliases": ["保存工程", "存wbpj", "save"],
+      "aliases": [
+        "保存工程",
+        "存wbpj",
+        "save"
+      ],
       "channel": "bridge",
       "attach_tier": "always",
       "invalidation_scope": null,
       "read_only": false,
-      "cascade_hint": "将当前内存态落盘，避免未保存关窗卡死。"
+      "cascade_hint": "将当前内存态落盘，避免未保存关窗卡死。",
+      "status": "live_verified",
+      "readback": "saved flag + wbpj file exists check"
     },
     "open_wbpj": {
-      "aliases": ["打开工程", "加载wbpj"],
+      "aliases": [
+        "打开工程",
+        "加载wbpj"
+      ],
       "channel": "bridge",
       "attach_tier": "forbidden",
       "invalidation_scope": null,
       "read_only": false,
-      "cascade_hint": "attach 模式下禁止重开工程。"
+      "cascade_hint": "attach 模式下禁止重开工程。",
+      "status": "live_verified",
+      "readback": "opened flag + inspect_project readback"
     },
     "close_wbpj": {
-      "aliases": ["关闭工程", "关wbpj"],
+      "aliases": [
+        "关闭工程",
+        "关wbpj"
+      ],
       "channel": "bridge",
       "attach_tier": "forbidden",
       "invalidation_scope": null,
       "read_only": false,
-      "cascade_hint": "attach 模式下禁止关闭主线工程；standalone 关闭必须走 close 协议先恢复再保存。"
+      "cascade_hint": "attach 模式下禁止关闭主线工程；standalone 关闭必须走 close 协议先恢复再保存。",
+      "status": "live_verified",
+      "readback": "saved_before_close + closed receipt"
     },
     "get_env_temp": {
-      "aliases": ["查环境温度", "当前温度"],
+      "aliases": [
+        "查环境温度",
+        "当前温度"
+      ],
       "channel": "mech",
       "attach_tier": "always",
       "invalidation_scope": null,
       "read_only": true,
-      "cascade_hint": "只读探针（attach 模式仅允许作用于当前已开 leg）。"
+      "cascade_hint": "只读探针（attach 模式仅允许作用于当前已开 leg）。",
+      "status": "mock_and_ledger",
+      "readback": "read-only thermal load probe"
     },
     "get_mesh_info": {
-      "aliases": ["查网格", "网格节点数", "看网格"],
+      "aliases": [
+        "查网格",
+        "网格节点数",
+        "看网格"
+      ],
       "channel": "mech",
       "attach_tier": "always",
       "invalidation_scope": null,
       "read_only": true,
-      "cascade_hint": "只读探针（attach 模式仅允许作用于当前已开 leg）。"
+      "cascade_hint": "只读探针（attach 模式仅允许作用于当前已开 leg）。",
+      "status": "mock_and_ledger",
+      "readback": "read-only mesh node/element probe"
     }
   }
 }

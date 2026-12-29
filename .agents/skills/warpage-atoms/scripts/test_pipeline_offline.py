@@ -608,6 +608,67 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         # import_trace, mesh, settings were skipped via checkpoint_manifest.json!
         self.assertEqual(ran_slots, ["solve", "results"])
 
+    def test_subprocess_imported_cli_canonical_overrides_and_receipts(self) -> None:
+        # 1. Calling probe_hpc_licenses(8) WITHOUT injecting lmstat_fn must NOT raise NameError('subprocess')
+        pre = WP.probe_hpc_licenses(8)
+        self.assertNotIn("subprocess", str(pre.get("reason", "")))
+        self.assertTrue(pre["checked"])
+
+        # 2. CLI --cores 8 / --dd-scope top / --trace-mat Copper / --clim-min / --clim-max MUST write canonical keys
+        out_cli = os.path.join(self.tmpdir, "cli_canon")
+        rc = WP.run_pipeline_cli([
+            "--out-dir", out_cli,
+            "--cores", "8",
+            "--dd-scope", "top",
+            "--trace-mat", "Copper",
+            "--clim-min", "-15.0",
+            "--clim-max", "25.0",
+            "--mock",
+        ])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_cli, "request_plan.json"), "r", encoding="utf-8") as pf:
+            rp = json.load(pf)
+        self.assertEqual(rp["solver"]["cores"], 8)
+        self.assertEqual(rp["metrology"]["measure_surface"], "top")
+        self.assertEqual(rp["materials"]["trace_material"], "Copper")
+        self.assertAlmostEqual(rp["metrology"]["clim_min_um"], -15.0)
+        self.assertAlmostEqual(rp["metrology"]["clim_max_um"], 25.0)
+
+        # 3. Real-bridge path with --cores 8 writes slot_receipts/hpc_precheck.json and includes in result.json
+        out_pre = os.path.join(self.tmpdir, "cli_precheck_receipt")
+
+        class _PreBridge:
+            def ping(self) -> dict:
+                return {"pong": True}
+
+            def inspect_project(self) -> dict:
+                return {"systems": [{"name": "SYS"}], "wbpj_path": os.path.join(out_pre, "p.wbpj")}
+
+            def ed_upsert_material(self, **kw) -> dict:
+                return {"ok": True}
+
+            def sync_and_open_mechanical(self, **kw) -> dict:
+                return {"ok": True}
+
+            def run_mech_slot(self, slot_name: str, result_file: str = "", **kw) -> dict:
+                data = {"slot_ok": True, "material_audit_verdict": "VERIFIED", "thermal_condition": {"active_count": 1}}
+                if slot_name == "results":
+                    nodes = [[float(x), float(y), 0.0, 10.0 - 0.2 * (x * x + y * y)] for x in range(5) for y in range(5)]
+                    with open(os.path.join(out_pre, "surface_nodes.json"), "w", encoding="utf-8") as sf:
+                        json.dump({"nodes": nodes}, sf)
+                    data.update({"uz_max_um": 10.0, "uz_min_um": 0.0, "uz_range_um": 10.0, "mesh_nodes": 100, "mesh_elements": 20, "thermal_condition_count": 1, "reaction_force_z_n": 0.0})
+                return {"slot_data": data}
+
+        p8 = WP.load_default_plan()
+        p8["solver"]["cores"] = 8
+        rc8 = WP.execute_warpage_plan(p8, out_pre, mock=False, client=_PreBridge())
+        self.assertEqual(rc8, 0)
+        self.assertTrue(os.path.isfile(os.path.join(out_pre, "slot_receipts", "hpc_precheck.json")))
+        with open(os.path.join(out_pre, "result.json"), "r", encoding="utf-8") as rf:
+            r8 = json.load(rf)
+        self.assertIsNotNone(r8.get("hpc_precheck"))
+        self.assertEqual(r8["wbpj_path"], os.path.join(out_pre, "p.wbpj"))
+
 
 if __name__ == "__main__":
     unittest.main()

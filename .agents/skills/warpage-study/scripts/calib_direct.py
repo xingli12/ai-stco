@@ -669,8 +669,26 @@ def run_direct_study(
                             _set_cte_and_refresh(mat_name, temp, cte_ppm)
 
                 best_verdict = evaluate_round_verdict(round_residuals, tol_um)
-                for row in plan_csv_rows[-len(cal_legs):]:
+                round_rows = plan_csv_rows[-len(cal_legs):] if cal_legs else []
+                for row in round_rows:
                     row["verdict"] = best_verdict
+                # Per-round Markdown summary (L.1) + PROG log line
+                r_md_lines = [
+                    f"# Calibration Round Report | T={temp:g}℃ | Round {rnd}",
+                    "",
+                    f"- **Material**: `{mat_name}`",
+                    f"- **CTE**: `{cte_ppm:.4f}` ppm/℃ (`{cte_ppm * 1e-6:.6e}` 1/℃)",
+                    f"- **Verdict**: `{best_verdict}` (tol=±{tol_um} μm)",
+                    "",
+                    "| Leg | Sim (μm) | Residual (sim-meas, μm) |",
+                    "|---|---:|---:|",
+                ]
+                for rr in round_rows:
+                    r_md_lines.append(f"| `{rr['cal_leg']}` | {rr['sim_uz_range_um']} | {rr['residual_um']} |")
+                r_md_path = os.path.join(direct_dir, f"round_T{temp:g}_r{rnd}_report.md")
+                with open(r_md_path, "w", encoding="utf-8") as rmf:
+                    rmf.write("\n".join(r_md_lines) + "\n")
+                print(f"[PROG] round T={temp:g}C r={rnd} cte={cte_ppm:.4f}ppm verdict={best_verdict}", flush=True)
                 if best_verdict in ("CONVERGED", "INFEASIBLE_OPPOSITE_SIGN"):
                     break
 
