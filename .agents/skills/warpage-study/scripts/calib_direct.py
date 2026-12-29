@@ -41,10 +41,19 @@ MAX_ROUND_RETRIES = 2
 class RoundInvalidated(RuntimeError):
     """Raised when a math-affecting interrupt arrives during an in-flight round."""
 
-    def __init__(self, message: str, scopes: List[str], legs: Optional[List[str]] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        scopes: List[str],
+        legs: Optional[List[str]] = None,
+        source: str = "cli",
+        updated_cte_ppm: Optional[Dict[str, Dict[str, float]]] = None,
+    ) -> None:
         super().__init__(message)
         self.scopes = list(scopes)
         self.legs = list(legs or [])
+        self.source = str(source)
+        self.updated_cte_ppm = dict(updated_cte_ppm or {})
 
 
 class LicenseBlockedError(RuntimeError):
@@ -337,6 +346,8 @@ def pause_checkpoint_gate(
                 f"Adopted manual Workbench GUI edit(s) during pause at '{label}': scopes={gui_rec['invalidation_scopes']}",
                 scopes=gui_rec["invalidation_scopes"],
                 legs=[leg] if leg else [],
+                source="gui_edit",
+                updated_cte_ppm=gui_rec["updated_cte_ppm"],
             )
 
     return {"paused": True, "gui_reconcile": gui_rec}
@@ -350,6 +361,9 @@ def run_direct_study(
     ed_snapshot_fn: Callable[[str], Dict[str, Any]],
     save_project_fn: Callable[[], Dict[str, Any]],
     force_doe: bool = False,
+    ed_refresh_fn: Optional[Callable[[], Any]] = None,
+    confirm_fn: Optional[Callable[[List[Dict[str, Any]]], bool]] = None,
+    pause_wait_fn: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     """
     Execute full direct calibration lifecycle:
@@ -422,9 +436,33 @@ def run_direct_study(
 
                 retries = 0
                 round_residuals: Dict[str, Optional[float]] = {}
+                tracked_mats = list(baseline_snaps.keys()) if baseline_snaps else [mat_name]
                 while True:
                     try:
+                        # Checkpoint 1: round-start (supports pause -> GUI edit -> auto-adopt & refresh)
+                        pause_checkpoint_gate(
+                            direct_dir=direct_dir,
+                            label="round-start",
+                            tracked_materials=tracked_mats,
+                            ed_snapshot_fn=ed_snapshot_fn,
+                            ed_refresh_fn=ed_refresh_fn,
+                            confirm_fn=confirm_fn,
+                            wait_fn=pause_wait_fn,
+                            in_flight=True,
+                        )
                         for leg in cal_legs:
+                            # Checkpoint 2: right before each leg solve (dual-channel pause + GUI edit check)
+                            pause_checkpoint_gate(
+                                direct_dir=direct_dir,
+                                label="solve",
+                                leg=leg,
+                                tracked_materials=tracked_mats,
+                                ed_snapshot_fn=ed_snapshot_fn,
+                                ed_refresh_fn=ed_refresh_fn,
+                                confirm_fn=confirm_fn,
+                                wait_fn=pause_wait_fn,
+                                in_flight=True,
+                            )
                             rkey = C.make_solve_resume_key(leg, temp, rnd, mat_name, cte_ppm, tref_c)
                             out_dir = os.path.join(solves_dir, rkey)
                             if rkey in done_solves:
@@ -441,7 +479,7 @@ def run_direct_study(
                                 if prep_needed:
                                     prepped_legs.add(leg)
                                 done_solves[rkey] = sim_res
-                                # Check interrupts immediately after each leg solve
+                                # Check spoken warpage-tune interrupts immediately after each leg solve
                                 _consume_interrupts_for_round(direct_dir, cursor_holder, in_flight=True)
 
                             sim_uz = float(sim_res["uz_range_um"])
@@ -479,7 +517,18 @@ def run_direct_study(
                             # Review P2 #14: explicit abort status, never bare exception / INFEASIBLE
                             aborted_reason = "ABORTED_TOO_MANY_INTERRUPTS"
                             raise StopIteration("ABORTED_TOO_MANY_INTERRUPTS")
-                        ed_set_cte_fn(mat_name, temp, cte_ppm)
+                        if inv.source == "gui_edit":
+                            # Advance cursor past freshly logged gui_edit entry to avoid double-invalidation
+                            latest_entries = IL.read_interrupts_since(direct_dir, cursor_holder["seq"])
+                            if latest_entries:
+                                cursor_holder["seq"] = max(int(e.get("seq", 0)) for e in latest_entries)
+                            # Adopt user's manual GUI CTE edit instead of overwriting it back!
+                            new_mat_ctes = inv.updated_cte_ppm.get(mat_name) or {}
+                            if t_key in new_mat_ctes:
+                                cte_ppm = float(new_mat_ctes[t_key])
+                                final_cte_ppm[t_key] = cte_ppm
+                        else:
+                            ed_set_cte_fn(mat_name, temp, cte_ppm)
 
                 best_verdict = evaluate_round_verdict(round_residuals, tol_um)
                 for row in plan_csv_rows[-len(cal_legs):]:
@@ -581,6 +630,16 @@ def run_direct_study(
         aborted_reason = str(stop)
 
     # 6. RESTORE baseline CTE AFTER DOE, save, and verify readback (clean_saved MUST include verify_ok!)
+    pause_checkpoint_gate(
+        direct_dir=direct_dir,
+        label="restore",
+        tracked_materials=list(baseline_snaps.keys()) if baseline_snaps else None,
+        ed_snapshot_fn=ed_snapshot_fn,
+        ed_refresh_fn=ed_refresh_fn,
+        confirm_fn=confirm_fn,
+        wait_fn=pause_wait_fn,
+        in_flight=False,
+    )
     restore_ok = True
     for t_key, b_cte in baseline_cte_ppm.items():
         mat_name = tunables_by_temp.get(t_key, str(direct_cfg.get("default_material", "EMC_A01")))

@@ -293,6 +293,65 @@ class TestWarpageStudy(unittest.TestCase):
         self.assertIn("cte", ctx.exception.scopes)
         self.assertEqual(refreshed["count"], 1)
 
+    def test_run_direct_study_adopts_gui_edit_during_pause_and_solves_with_new_cte(self) -> None:
+        direct_dir = os.path.join(self.proj, "03_runs", "direct")
+        os.makedirs(direct_dir, exist_ok=True)
+        # Pause right before the first 'solve' checkpoint
+        with open(os.path.join(direct_dir, "pause_request"), "w", encoding="utf-8") as f:
+            json.dump({"stop_at": "solve", "leg": "leg20"}, f)
+
+        cfg = self._base_direct_cfg()
+        cfg["temps_c"] = [25.0]
+        cfg["verify_legs"] = []
+        cfg["doe_legs"] = []
+        cfg["rounds_plan_ppm"] = {"25": [15.5]}
+        cfg["measured_uz_range_um"] = {"25": {"leg20": 26.4}}
+
+        live_cte_per_c = {"EMC_A01": 1.55e-5}
+        seen_solve_ctes: List[float] = []
+        refresh_calls = {"n": 0}
+
+        def ed_set(mat: str, temp: float, cte_ppm: float) -> Dict[str, Any]:
+            live_cte_per_c[mat] = float(cte_ppm) * 1.0e-6
+            return {"updated": True}
+
+        def ed_snap(mat: str) -> Dict[str, Any]:
+            return {
+                "tref_c": 175.0,
+                "density_kg_m3": 1950.0,
+                "elasticity_table": [{"temp_c": 25.0, "youngs_pa": 2.1183e10, "poissons_ratio": 0.235}],
+                "secant_cte_table": [{"temp_c": 25.0, "cte_per_c": live_cte_per_c[mat]}],
+            }
+
+        def pause_wait() -> None:
+            # User edits EMC_A01 25C CTE in Workbench GUI from 15.5 -> 12.8 ppm/C and resumes!
+            live_cte_per_c["EMC_A01"] = 1.28e-5
+            pr = os.path.join(direct_dir, "pause_request")
+            if os.path.exists(pr):
+                os.remove(pr)
+
+        def solve_fn(leg: str, temp: float, mat: str, cte_ppm: float, rnd: int, prep: bool, out_dir: str) -> Dict[str, Any]:
+            seen_solve_ctes.append(cte_ppm)
+            return {"uz_range_um": 26.4 if abs(cte_ppm - 12.8) < 1e-4 else 60.0, "status": "PASS"}
+
+        summary = CD.run_direct_study(
+            self.proj,
+            cfg,
+            solve_fn,
+            ed_set,
+            ed_snap,
+            lambda: {"saved": True},
+            ed_refresh_fn=lambda: refresh_calls.__setitem__("n", refresh_calls["n"] + 1),
+            confirm_fn=lambda changes: True,
+            pause_wait_fn=pause_wait,
+        )
+        self.assertEqual(summary["overall"], "PASS")
+        self.assertEqual(seen_solve_ctes, [12.8])
+        self.assertAlmostEqual(summary["temps"]["25"]["final_cte_ppm"], 12.8, places=4)
+        self.assertGreaterEqual(refresh_calls["n"], 1)
+        entries = IL.read_interrupts_since(direct_dir, 0)
+        self.assertTrue(any(e["source"] == "gui_edit" and e["op"] == "set_cte" for e in entries))
+
 
 if __name__ == "__main__":
     unittest.main()
