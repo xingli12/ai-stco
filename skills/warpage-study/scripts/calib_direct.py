@@ -885,7 +885,7 @@ def build_live_solve_fn(
             plan = {
                 "case_id": f"{leg}_T{temp_c:g}_r{ridx}",
                 "geometry": {"quarter_symmetry": bool(direct_cfg.get("quarter_symmetry", True))},
-                "materials": {"tref_c": tref_c, "body_material_map": dict(direct_cfg.get("body_map") or {}), "definitions": []},
+                "materials": {"tref_c": tref_c, "body_map": dict(direct_cfg.get("body_map") or {}), "definitions": []},
                 "mesh": {
                     "element_size_mm": float(direct_cfg.get("element_size_mm", 0.4)),
                     "element_order": str(direct_cfg.get("element_order", "linear")),
@@ -897,6 +897,14 @@ def build_live_solve_fn(
 
         plan["case_id"] = f"{leg}_T{temp_c:g}_r{ridx}"
         plan["system_name"] = sys_name
+        # Strip creation-time geometry input fields so reusing an existing direct_build system
+        # never triggers REUSE_SYSTEM_INPUT_CONFLICT in warpage_pipeline.
+        geom_blk = plan.get("geometry")
+        if isinstance(geom_blk, dict):
+            geom_blk.pop("anf_path", None)
+            geom_blk.pop("scdoc_path", None)
+            if geom_blk.get("source") == "geometry_file":
+                geom_blk.pop("source", None)
         plan.setdefault("boundary_and_load", {})["temp_c"] = float(temp_c)
         plan["boundary_and_load"]["tref_c"] = tref_c
         override_slots = (
@@ -1023,8 +1031,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             return client.ed_get_material_snapshot(material_name=mat, system_name=head_sys)
 
         def _live_refresh() -> None:
-            for sname in sys_map.values():
-                client.sync_and_open_mechanical(system_name=sname)
+            # WB-side Model.Refresh() ONLY across mapped systems (does NOT open Mechanical GUI
+            # for every leg on every round, and NEVER calls Model.RefreshMaterials()).
+            target_names = list(sys_map.values())
+            if hasattr(client, "exec_custom_script") and target_names:
+                code_lines = []
+                for sname in target_names:
+                    esc = str(sname).replace('"', '\\"')
+                    code_lines.append(f'_s = GetSystem(Name="{esc}")')
+                    code_lines.append('if _s is not None: _s.GetComponent(Name="Model").Refresh()')
+                client.exec_custom_script("workbench", "\n".join(code_lines))
+            else:
+                for sname in target_names:
+                    client.sync_and_open_mechanical(system_name=sname)
 
         def _live_save() -> bool:
             res = client.save_project(overwrite=True)

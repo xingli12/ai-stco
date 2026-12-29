@@ -413,7 +413,59 @@ class TestWarpageStudy(unittest.TestCase):
         self.assertIn("MISSING_RESULT_JSON", r_nores["reason"])
         self.assertEqual(created_sys["n"], 0)
 
-        # 6. Verify run_direct_study auto-calls ed_refresh_fn right after ed_set_cte_fn & charges budget once per solve
+        # 6. Verify default plan (body_map key!) passes REAL warpage_pipeline.validate_and_normalize_plan
+        captured_plans: List[Dict[str, Any]] = []
+
+        def _capture_pipeline(raw_plan: Dict[str, Any], out_dir: str, mock: bool, override_slots: tuple, client: Any) -> int:
+            captured_plans.append(json.loads(json.dumps(raw_plan)))
+            os.makedirs(out_dir, exist_ok=True)
+            with open(os.path.join(out_dir, "result.json"), "w", encoding="utf-8") as f:
+                json.dump({"status": "PASS", "uz_range_um": 26.4, "signed_bow_um": -23.1, "mesh_fingerprint": {"nodes": 3339}}, f)
+            return 0
+
+        min_cfg = {
+            "system_map": {"leg20": "SYS"},
+            "tref_c": 175.0,
+            "body_map": {"Substrate": "SUB_CORE_A", "Die": "SI_DIE", "EMC": "EMC_A01"},
+            "cores": 4,
+        }
+        s_min = CD.build_live_solve_fn(_FakeClient(), min_cfg, pipeline_fn=_capture_pipeline)
+        r_min = s_min("leg20", 25.0, "EMC_A01", 11.7, 1, True, os.path.join(self.tmpdir, "lv_min"))
+        self.assertEqual(r_min["status"], "PASS")
+        self.assertEqual(captured_plans[-1]["materials"]["body_map"], min_cfg["body_map"])
+        self.assertNotIn("body_material_map", captured_plans[-1]["materials"])
+        # Validate against real warpage_pipeline.validate_and_normalize_plan when warpage-atoms is present
+        repo_root = C.resolve_repo_root()
+        atoms_dir = os.path.join(repo_root, "skills", "warpage-atoms", "scripts")
+        if os.path.isdir(atoms_dir):
+            if atoms_dir not in sys.path:
+                sys.path.insert(0, atoms_dir)
+            import warpage_pipeline as WP
+            _, v_errs, _ = WP.validate_and_normalize_plan(
+                captured_plans[-1],
+                override_slots=("import_trace", "mesh", "settings", "solve", "results"),
+            )
+            self.assertEqual(v_errs, [], f"Default plan failed real validate_and_normalize_plan: {v_errs}")
+
+        # 7. Verify base_plans_by_leg strips anf_path / scdoc_path / source='geometry_file' on system reuse
+        dirty_cfg = {
+            "system_map": {"leg20": "SYS"},
+            "plans_by_leg": {
+                "leg20": {
+                    "geometry": {"source": "geometry_file", "scdoc_path": "C:/x/a.scdoc", "anf_path": "C:/x/a.anf", "quarter_symmetry": True},
+                    "materials": {"tref_c": 175.0, "body_map": {"Substrate": "SUB_CORE_A"}},
+                }
+            },
+        }
+        s_dirty = CD.build_live_solve_fn(_FakeClient(), dirty_cfg, pipeline_fn=_capture_pipeline)
+        r_dirty = s_dirty("leg20", 25.0, "EMC_A01", 11.7, 1, False, os.path.join(self.tmpdir, "lv_dirty"))
+        self.assertEqual(r_dirty["status"], "PASS")
+        g_after = captured_plans[-1]["geometry"]
+        self.assertNotIn("anf_path", g_after)
+        self.assertNotIn("scdoc_path", g_after)
+        self.assertNotIn("source", g_after)
+
+        # 8. Verify run_direct_study auto-calls ed_refresh_fn right after ed_set_cte_fn & charges budget once per solve
         events: List[str] = []
         cfg = self._base_direct_cfg()
         cfg["cal_legs"] = ["leg20"]
