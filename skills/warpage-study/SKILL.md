@@ -51,6 +51,11 @@ Orchestrates multi-leg package warpage studies (`CAL → merge → VERIFY → ga
   1. **Preferred — Spoken commands via `warpage-tune`:** `pause` → `set-cte` (enforces `ppm/℃` + readback + `interrupts.jsonl`) → `resume`.
   2. **Supported during pause — Manual Workbench GUI edits:** `calib_direct.pause_checkpoint_gate()` calls `reconcile_gui_material_edits()` on resume to diff live ED snapshots against pre-pause snapshots, log `source="gui_edit"` entries into `interrupts.jsonl` (zero black-box edits), prompt confirmation when `confirm_fn` is provided, trigger WB-side `Model.Refresh()`, and raise `RoundInvalidated` so subsequent solves run on the user's edits.
 
+## Multi-System Chain Builder & Live Run Monitor
+
+- **`scripts/direct_build.py`:** Builds multi-leg Workbench projects with deduplicated External Data `.anf` systems, strict **1-to-1 chain** Engineering Data sharing (never star), one-time material import at chain head, and mandatory **`.wbpj` XML `<DataSharedFrom>` topology assertion** (`FAIL_CHAIN_TOPOLOGY` on broken or star links).
+- **`scripts/watch_run.py`:** Always-on-top Tkinter monitor refreshing `run_log.txt` every `2s` with **`【⏸ 暂停】` / `【▶ 继续】`** buttons writing/removing `<direct>/pause_request` (same contract as spoken `warpage-tune pause/resume`).
+
 ## Maintenance
 
 Run `python skills/warpage-study/scripts/sync_install.py` after any edit.

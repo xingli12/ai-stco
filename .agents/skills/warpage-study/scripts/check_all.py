@@ -17,9 +17,12 @@ SELF_TESTS: List[Tuple[str, List[str]]] = [
     ("orchestrator.py", ["--self-test"]),
     ("calibration_fit.py", ["--self-test"]),
     ("calib_direct.py", ["--self-test"]),
+    ("direct_build.py", ["--self-test"]),
+    ("watch_run.py", ["--self-test"]),
     ("statement.py", ["--self-test"]),
     ("report.py", ["--self-test"]),
     ("test_warpage_study.py", []),
+    ("test_build_and_watch.py", []),
 ]
 
 NO_SELF_TEST: Dict[str, str] = {

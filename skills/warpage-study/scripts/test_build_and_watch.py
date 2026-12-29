@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+TDD Tests for direct_build.py (multi-system chain ED builder + .wbpj XML topology assertion)
+and watch_run.py (live run_log monitor & Pause/Resume button controller).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from typing import Any, Dict, List
+
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+import direct_build as DB
+import watch_run as WR
+
+
+class _MockBuildBridge:
+    def __init__(self) -> None:
+        self._sys_counter = 0
+        self.created_ed: List[tuple[str, str]] = []
+        self.created_ss: List[str] = []
+        self.transfers: List[tuple[str, str]] = []
+        self.chain_arg: List[str] = []
+        self.upserted_mats: List[tuple[str, str]] = []
+        self.saved_wbpj: str = ""
+
+    def create_external_data(self, display_name: str, file_path: str = "") -> Dict[str, Any]:
+        name = f"SYS {self._sys_counter}" if self._sys_counter > 0 else "SYS"
+        self._sys_counter += 1
+        self.created_ed.append((name, file_path))
+        return {"system_name": name, "display_text": display_name}
+
+    def create_static_structural(self, display_name: str = "SS") -> Dict[str, Any]:
+        name = f"SYS {self._sys_counter}" if self._sys_counter > 0 else "SYS"
+        self._sys_counter += 1
+        self.created_ss.append(name)
+        return {"system_name": name, "display_text": display_name}
+
+    def transfer_external_data_to_setup(self, source_system_name: str, target_system_name: str, target_component: str = "Setup") -> Dict[str, Any]:
+        self.transfers.append((source_system_name, target_system_name))
+        return {"linked": True}
+
+    def share_ed_chain(self, system_names: List[str]) -> Dict[str, Any]:
+        self.chain_arg = list(system_names)
+        return {"links": [{"from": system_names[i - 1], "to": system_names[i]} for i in range(1, len(system_names))]}
+
+    def ed_upsert_material(self, system_name: str | None = None, **kwargs: Any) -> Dict[str, Any]:
+        self.upserted_mats.append((str(system_name), str(kwargs.get("material_name"))))
+        return {"material_name": kwargs.get("material_name"), "tref_c": 175.0}
+
+    def save_project(self, wbpj_path: str | None = None, overwrite: bool = True) -> Dict[str, Any]:
+        assert wbpj_path is not None
+        self.saved_wbpj = wbpj_path
+        os.makedirs(os.path.dirname(wbpj_path), exist_ok=True)
+        # Write realistic .wbpj XML representing the exact 1-to-1 chain built
+        links_xml = []
+        for i in range(1, len(self.chain_arg)):
+            links_xml.append(
+                f'  <System name="{self.chain_arg[i]}">'
+                f'<Component name="Engineering Data"><DataSharedFrom System="{self.chain_arg[i - 1]}" Component="Engineering Data" /></Component>'
+                f"</System>"
+            )
+        head_xml = f'  <System name="{self.chain_arg[0]}"><Component name="Engineering Data" /></System>' if self.chain_arg else ""
+        xml = f'<?xml version="1.0" encoding="utf-8"?>\n<WorkbenchProject>\n{head_xml}\n' + "\n".join(links_xml) + "\n</WorkbenchProject>\n"
+        with open(wbpj_path, "w", encoding="utf-8") as f:
+            f.write(xml)
+        return {"saved": True, "wbpj_path": wbpj_path}
+
+
+class TestDirectBuildAndWatchRun(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="db_wr_test_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_xml_chain_topology_assertion_accepts_chain_rejects_star_and_broken(self) -> None:
+        chain_xml = """<?xml version="1.0"?>
+        <WorkbenchProject>
+          <System name="SYS 3"><Component name="Engineering Data" /></System>
+          <System name="SYS 4"><Component name="Engineering Data"><DataSharedFrom System="SYS 3" Component="Engineering Data" /></Component></System>
+          <System name="SYS 5"><Component name="Engineering Data"><DataSharedFrom System="SYS 4" Component="Engineering Data" /></Component></System>
+        </WorkbenchProject>"""
+        ok, errs = DB.verify_chain_topology_xml(chain_xml, ["SYS 3", "SYS 4", "SYS 5"])
+        self.assertTrue(ok, errs)
+
+        # Star topology (SYS 4 and SYS 5 both share from SYS 3) -> MUST FAIL_CHAIN_TOPOLOGY!
+        star_xml = """<?xml version="1.0"?>
+        <WorkbenchProject>
+          <System name="SYS 3"><Component name="Engineering Data" /></System>
+          <System name="SYS 4"><Component name="Engineering Data"><DataSharedFrom System="SYS 3" Component="Engineering Data" /></Component></System>
+          <System name="SYS 5"><Component name="Engineering Data"><DataSharedFrom System="SYS 3" Component="Engineering Data" /></Component></System>
+        </WorkbenchProject>"""
+        ok_star, errs_star = DB.verify_chain_topology_xml(star_xml, ["SYS 3", "SYS 4", "SYS 5"])
+        self.assertFalse(ok_star)
+        self.assertTrue(any("FAIL_CHAIN_TOPOLOGY" in e for e in errs_star))
+
+        # Broken chain (SYS 5 missing share link) -> MUST FAIL_CHAIN_TOPOLOGY!
+        broken_xml = """<?xml version="1.0"?>
+        <WorkbenchProject>
+          <System name="SYS 3"><Component name="Engineering Data" /></System>
+          <System name="SYS 4"><Component name="Engineering Data"><DataSharedFrom System="SYS 3" Component="Engineering Data" /></Component></System>
+          <System name="SYS 5"><Component name="Engineering Data" /></System>
+        </WorkbenchProject>"""
+        ok_brk, errs_brk = DB.verify_chain_topology_xml(broken_xml, ["SYS 3", "SYS 4", "SYS 5"])
+        self.assertFalse(ok_brk)
+        self.assertTrue(any("FAIL_CHAIN_TOPOLOGY" in e for e in errs_brk))
+
+    def test_build_multi_direct_deduplicates_anf_and_verifies_report(self) -> None:
+        anf1 = os.path.join(self.tmpdir, "CS000513.anf")
+        anf2 = os.path.join(self.tmpdir, "CS000512.anf")
+        for p in (anf1, anf2):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("ANF_CONTENT")
+
+        legs = [
+            {"leg": "leg20", "anf_path": anf1},
+            {"leg": "leg21", "anf_path": anf1},  # duplicate ANF -> must deduplicate!
+            {"leg": "leg25", "anf_path": anf2},
+        ]
+        wbpj_out = os.path.join(self.tmpdir, "build", "multi_direct.wbpj")
+        bridge = _MockBuildBridge()
+        report = DB.build_multi_direct_project(
+            legs=legs,
+            out_wbpj=wbpj_out,
+            bridge=bridge,
+            materials=[
+                {
+                    "material_name": "EMC_A01",
+                    "density_kg_m3": 1950.0,
+                    "tref_c": 175.0,
+                    "temps_c": [25.0, 250.0],
+                    "youngs_modulus_pa": [2.1183e10, 1.52e9],
+                    "poissons_ratio": [0.235, 0.235],
+                    "secant_cte_per_c": [1.55e-5, 4.2e-5],
+                }
+            ],
+        )
+        self.assertEqual(report["status"], "PASS")
+        self.assertTrue(report["topology_ok"])
+        self.assertTrue(report["saved"])
+        self.assertEqual(len(bridge.created_ed), 2)  # deduplicated from 3 legs to 2 unique ANF sources!
+        self.assertEqual(len(bridge.created_ss), 3)
+        self.assertEqual(len(bridge.transfers), 3)
+        self.assertEqual(len(bridge.chain_arg), 3)
+        # Materials imported once at chain head only
+        self.assertEqual(len(bridge.upserted_mats), 1)
+        self.assertEqual(bridge.upserted_mats[0][0], bridge.chain_arg[0])
+        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(wbpj_out), "build_report.json")))
+
+    def test_watch_run_controller_pause_resume_and_log_tail(self) -> None:
+        direct_dir = os.path.join(self.tmpdir, "direct")
+        os.makedirs(direct_dir, exist_ok=True)
+        log_path = os.path.join(direct_dir, "run_log.txt")
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write("INFO | Starting run\nPROG | leg20 T25 solve running\nDEBUG | heartbeat\n")
+
+        ctl = WR.RunMonitorController(direct_dir)
+        self.assertFalse(ctl.is_paused())
+        snap = ctl.read_snapshot(max_lines=5)
+        self.assertIn("leg20 T25 solve running", snap["current_step"])
+        self.assertEqual(len(snap["tail_lines"]), 3)
+
+        # Click Pause -> writes pause_request {"stop_at": "next"}
+        ctl.click_pause(stop_at="next")
+        self.assertTrue(ctl.is_paused())
+        with open(os.path.join(direct_dir, "pause_request"), "r", encoding="utf-8") as pf:
+            req = json.load(pf)
+        self.assertEqual(req["stop_at"], "next")
+
+        # Click Resume -> removes pause_request
+        ctl.click_resume()
+        self.assertFalse(ctl.is_paused())
+        self.assertFalse(os.path.exists(os.path.join(direct_dir, "pause_request")))
+
+
+if __name__ == "__main__":
+    unittest.main()
