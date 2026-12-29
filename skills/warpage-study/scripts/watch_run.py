@@ -16,7 +16,71 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
-_STATUS_PREFIXES = ("PROG", "PAUSE", "IRQ")
+_STATUS_PREFIXES = ("PROG", "SOLVE", "STAGE", "BRIDGE", "ckpt", "ws_save", "PAUSE", "IRQ")
+_NEW_ROUND_MARKERS = ("=== NEW RUN", "=== ROUND", "[STAGE] start", "[PROG] starting")
+
+
+def _matches_step_prefix(line: str) -> bool:
+    s = line.strip()
+    if not s:
+        return False
+    parts = s.split(" ", 1)
+    head = parts[1].strip() if (len(parts) == 2 and (parts[0].endswith("Z") or ":" in parts[0])) else s
+    cleaned = head.lstrip("[").strip()
+    return any(cleaned.startswith(p) for p in _STATUS_PREFIXES)
+
+
+class IncrementalLogTailer:
+    """
+    Offline-testable mirror of CopilotHudForm's byte-cursor incremental run_log.txt tailer.
+    Supports: incremental append, file truncation/switch reset, new-round clear, 40-line cap,
+    StepLabel prefix extraction, and redraw-only-on-change semantics.
+    """
+
+    def __init__(self, max_lines: int = 40) -> None:
+        self.max_lines = max(1, int(max_lines))
+        self.file_path: str = ""
+        self.byte_offset: int = 0
+        self.lines: List[str] = []
+        self.current_step: str = "等待任务启动..."
+        self._last_rendered: str = ""
+
+    def poll(self, log_path: str) -> Dict[str, Any]:
+        if not log_path or not os.path.isfile(log_path):
+            return {"changed": False, "current_step": self.current_step, "lines": list(self.lines)}
+        if log_path != self.file_path:
+            self.file_path = log_path
+            self.byte_offset = 0
+            self.lines = []
+            self._last_rendered = ""
+        size = os.path.getsize(log_path)
+        if size < self.byte_offset:
+            self.byte_offset = 0
+            self.lines = []
+        if size == self.byte_offset:
+            return {"changed": False, "current_step": self.current_step, "lines": list(self.lines)}
+
+        with open(log_path, "rb") as f:
+            f.seek(self.byte_offset)
+            raw = f.read()
+            self.byte_offset = f.tell()
+
+        text = raw.decode("utf-8", errors="replace")
+        for ln in text.splitlines():
+            clean = ln.replace("\x00", "").rstrip()
+            if not clean:
+                continue
+            if any(m in clean for m in _NEW_ROUND_MARKERS):
+                self.lines = []
+            self.lines.append(clean)
+            if _matches_step_prefix(clean):
+                self.current_step = clean
+        if len(self.lines) > self.max_lines:
+            self.lines = self.lines[-self.max_lines:]
+        rendered = "\n".join(self.lines)
+        changed = rendered != self._last_rendered
+        self._last_rendered = rendered
+        return {"changed": changed, "current_step": self.current_step, "lines": list(self.lines)}
 
 
 class RunMonitorController:

@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -537,23 +538,34 @@ def execute_warpage_plan(
                 return EXIT_CONTRACT_ERROR
 
     completed_slots: Dict[str, str] = {}
+    ckpt_wbpj_path: str = ""
     if resume and os.path.isfile(checkpoint_path):
         try:
             with open(checkpoint_path, "r", encoding="utf-8") as cf:
                 ckpt = json.load(cf)
             completed_slots = dict(ckpt.get("completed_slots") or {})
+            ckpt_wbpj_path = str(ckpt.get("wbpj_path") or "").strip()
         except Exception:
             completed_slots = {}
+    if resume and not ckpt_wbpj_path:
+        req_prev_path = os.path.join(out_dir_abs, "request_plan.json")
+        if os.path.isfile(req_prev_path):
+            try:
+                with open(req_prev_path, "r", encoding="utf-8") as rf_p:
+                    ckpt_wbpj_path = str(json.load(rf_p).get("wbpj_path") or "").strip()
+            except Exception:
+                ckpt_wbpj_path = ""
 
-    def _record_checkpoint(slot_key: str, receipt_file: str) -> None:
+    def _record_checkpoint(slot_key: str, receipt_file: str, wbpj_val: str = "") -> None:
         completed_slots[slot_key] = receipt_file
-        _write_json(
-            checkpoint_path,
-            {
-                "updated_at_utc": _utc_now_iso(),
-                "completed_slots": completed_slots,
-            },
-        )
+        payload_ckpt: Dict[str, Any] = {
+            "updated_at_utc": _utc_now_iso(),
+            "completed_slots": completed_slots,
+        }
+        eff_wbpj = str(wbpj_val or plan.get("wbpj_path") or ckpt_wbpj_path or "").strip()
+        if eff_wbpj:
+            payload_ckpt["wbpj_path"] = eff_wbpj
+        _write_json(checkpoint_path, payload_ckpt)
 
     plan, errors, unit_warnings = validate_and_normalize_plan(raw_plan, override_slots=override_slots)
     if allow_safe_core_fallback is not None:
@@ -580,9 +592,42 @@ def execute_warpage_plan(
     manual_geometry = bool(geom_cfg_pre.get("manual_geometry", False))
     mandatory_geom_pause = bool(geom_cfg_pre.get("pause_geometry", False) or manual_geometry or lifecycle_mode == "buddy")
 
+    os.makedirs(out_dir_abs, exist_ok=True)
+    receipts_dir = os.path.join(out_dir_abs, "slot_receipts")
+    os.makedirs(receipts_dir, exist_ok=True)
+    run_log_path = os.path.join(out_dir_abs, "run_log.txt")
+    _bridge_ref: List[Any] = [None]
+
+    def _log_run(tag: str, msg: str) -> None:
+        line = f"{_utc_now_iso()} [{tag}] {msg}"
+        try:
+            with open(run_log_path, "a", encoding="utf-8") as lf:
+                lf.write(line + "\n")
+                lf.flush()
+        except Exception:
+            pass
+        print(f"[{tag}] {msg}", flush=True)
+
+    def _notify_hud(text: str, bg_rgb: Optional[List[int]] = None, log_evt: bool = False) -> None:
+        br = _bridge_ref[0]
+        if br is None:
+            return
+        if hasattr(br, "hud_status"):
+            try:
+                br.hud_status(text=text, bg_rgb=bg_rgb, run_dir=out_dir_abs)
+            except Exception:
+                pass
+        if log_evt and hasattr(br, "log_event"):
+            try:
+                br.log_event(message=text, level="INFO")
+            except Exception:
+                pass
+
     def _maybe_pause(slot_label: str, mandatory: bool = False) -> None:
         want_pause = mandatory or (not auto) or (slot_label in buddy_pause_slots) or (interact_cfg.get(slot_label) == "pause")
         if want_pause:
+            _log_run("PAUSE", f"waiting_{slot_label}.flag (mandatory={mandatory})")
+            _notify_hud(f"暂停等待确认: {slot_label}", [219, 234, 254], log_evt=True)
             wait_for_slot_continue(
                 out_dir_abs,
                 slot_label,
@@ -590,10 +635,10 @@ def execute_warpage_plan(
                 mandatory=mandatory,
                 wait_fn=pause_wait_fn,
             )
+            _log_run("IRQ", f"continue_{slot_label}.flag received, resuming")
+            _notify_hud(f"已恢复执行 (离开 {slot_label})", [255, 244, 206], log_evt=True)
 
-    os.makedirs(out_dir_abs, exist_ok=True)
-    receipts_dir = os.path.join(out_dir_abs, "slot_receipts")
-    os.makedirs(receipts_dir, exist_ok=True)
+    _log_run("STAGE", f"start case={plan.get('case_id', 'warpage_case')} mode={'mock' if mock else 'real_bridge'} resume={resume}")
 
     request_record = copy.deepcopy(plan)
     request_record["unit_warnings"] = unit_warnings
@@ -612,10 +657,17 @@ def execute_warpage_plan(
     nominal_span = (float(half_xy[0]), float(half_xy[1])) if quarter_sym else (2.0 * float(half_xy[0]), 2.0 * float(half_xy[1]))
 
     surface_nodes_path = os.path.join(out_dir_abs, "surface_nodes.json")
+    fit_json_path = os.path.join(out_dir_abs, "fit.json")
     mesh_3d_path = os.path.join(out_dir_abs, "warpage_mesh_3d.json")
     views_dir = os.path.join(out_dir_abs, "views")
     html_3d_path = os.path.join(out_dir_abs, "warpage_3d.html")
     vtu_3d_path = os.path.join(out_dir_abs, "warpage_3d.vtu")
+    metro_cfg = plan.get("metrology") or {}
+    clim_min_um = metro_cfg.get("clim_min_um")
+    clim_max_um = metro_cfg.get("clim_max_um")
+    display_unit = str(metro_cfg.get("display_unit") or (plan.get("solver") or {}).get("result_unit") or "um").strip().lower()
+    if display_unit not in ("um", "mm"):
+        display_unit = "um"
 
     if mock:
         nodes = _generate_mock_point_cloud(plan)
@@ -644,13 +696,21 @@ def execute_warpage_plan(
             },
         )
         surf_metrics = M.compute_surface_metrics(nodes, quarter_symmetry=quarter_sym, nominal_xy_mm=nominal_span)
+        fit_info: Optional[Dict[str, Any]] = None
+        if len(nodes) >= 6:
+            try:
+                fit_info = M.fit_warpage_surface(nodes)
+                _write_json(fit_json_path, fit_info)
+            except Exception:
+                fit_info = None
         mock_mesh_3d = V3D.build_mock_mesh_3d(plan, nodes)
         _write_json(mesh_3d_path, mock_mesh_3d)
-        v_meta = {
+        v_meta: Dict[str, Any] = {
             "case_id": case_id,
             "temp_c": temp_c,
             "tref_c": tref_c,
             "measure_surface": msurf,
+            "display_unit": display_unit,
             "uz_max_um": surf_metrics["uz_max_um"],
             "uz_min_um": surf_metrics["uz_min_um"],
             "uz_range_um": surf_metrics["uz_range_um"],
@@ -658,6 +718,10 @@ def execute_warpage_plan(
             "mesh_nodes": len(nodes) * 4,
             "mesh_elements": len(nodes),
         }
+        if clim_min_um is not None:
+            v_meta["clim_min_um"] = float(clim_min_um)
+        if clim_max_um is not None:
+            v_meta["clim_max_um"] = float(clim_max_um)
         V3D.export_warpage_html(mock_mesh_3d, v_meta, html_3d_path)
         V3D.export_warpage_vtu(mock_mesh_3d, vtu_3d_path)
         png_views = {
@@ -700,12 +764,16 @@ def execute_warpage_plan(
             "tref_c": tref_c,
             "temp_c": temp_c,
             "measure_surface": msurf,
+            "display_unit": display_unit,
+            "clim_min_um": float(clim_min_um) if clim_min_um is not None else None,
+            "clim_max_um": float(clim_max_um) if clim_max_um is not None else None,
             "uz_max_um": surf_metrics["uz_max_um"],
             "uz_min_um": surf_metrics["uz_min_um"],
             "uz_range_um": surf_metrics["uz_range_um"],
             "signed_bow_um": surf_metrics["signed_bow_um"],
             "best_fit_plane_range_um": surf_metrics["best_fit_plane_range_um"],
             "best_fit_plane_rms_um": surf_metrics["best_fit_plane_rms_um"],
+            "fit": fit_info,
             "diagnostic_all_bodies": {
                 "dd_all_uz_max_um": round(surf_metrics["uz_max_um"] + 0.15, 4),
                 "dd_all_uz_min_um": round(surf_metrics["uz_min_um"] - 0.15, 4),
@@ -730,11 +798,41 @@ def execute_warpage_plan(
     wb_proc_record: Optional[Dict[str, Any]] = None
     owns_wb = False
     bridge = client
+
+    # P0-4: Recover prior wbpj_path on --resume so managed WB / bridge reopens the saved project
+    resume_wbpj = str(
+        (plan.get("lifecycle") or {}).get("reuse_wbpj")
+        or plan.get("wbpj_path")
+        or ckpt_wbpj_path
+        or ""
+    ).strip()
+    if resume:
+        if resume_wbpj:
+            plan.setdefault("lifecycle", {})["reuse_wbpj"] = resume_wbpj
+            plan["wbpj_path"] = resume_wbpj
+        elif manage_wb:
+            _write_json(
+                os.path.join(out_dir_abs, "fail_diag.json"),
+                {
+                    "failure_category": "RESUME_WBPJ_NOT_FOUND",
+                    "error": "--resume with --manage-wb requires a prior wbpj_path in checkpoint_manifest.json, request_plan.json, or --reuse-wbpj.",
+                    "timestamp_utc": _utc_now_iso(),
+                },
+            )
+            _log_run("FAIL", "RESUME_WBPJ_NOT_FOUND: cannot resume managed WB without prior wbpj_path")
+            return EXIT_CONTRACT_ERROR
+
     if bridge is None and (manage_wb or lifecycle_mode in ("scratch", "buddy")):
         import wb_lifecycle as WBL
         default_wbjn = os.path.join(REPO_ROOT, "ansys_bridge", "bridge_server.wbjn")
         wbjn_path = bridge_wbjn or default_wbjn
-        wb_info = WBL.launch_managed_wb(run_dir=out_dir_abs, bridge_wbjn=wbjn_path, port=port, mock=False)
+        wb_info = WBL.launch_managed_wb(
+            run_dir=out_dir_abs,
+            bridge_wbjn=wbjn_path,
+            wbpj_path=(resume_wbpj if (resume and resume_wbpj) else None),
+            port=port,
+            mock=False,
+        )
         port = int(wb_info["port"])
         wb_proc_record = wb_info.get("process_record")
         owns_wb = True
@@ -747,6 +845,7 @@ def execute_warpage_plan(
                 time.sleep(1.0)
     elif bridge is None:
         bridge = Ansys2020BridgeClient(host=host, port=port, timeout=solve_timeout_sec)
+    _bridge_ref[0] = bridge
 
     try:
         bridge.ping()
@@ -763,9 +862,11 @@ def execute_warpage_plan(
 
     current_slot = "bootstrap"
     slot_receipts: Dict[str, Any] = {}
+    _notify_hud(f"正在初始化任务: {case_id}", [255, 244, 206], log_evt=True)
     try:
         reuse_wbpj = str((plan.get("lifecycle") or {}).get("reuse_wbpj") or "").strip()
         if reuse_wbpj and hasattr(bridge, "open_project"):
+            _log_run("BRIDGE", f"open_project {reuse_wbpj}")
             bridge.open_project(reuse_wbpj)
         proj_info = bridge.inspect_project()
         existing_sys = {s["name"] for s in (proj_info.get("systems") or [])}
@@ -787,8 +888,16 @@ def execute_warpage_plan(
                 shutil.copy2(anf_raw, staged_anf)
                 ed_disp = f"ED_{os.path.splitext(os.path.basename(anf_raw))[0]}"
                 ed_res = bridge.create_external_data(ed_disp, staged_anf)
-                bridge.transfer_external_data_to_setup(str(ed_res["system_name"]), sys_name, target_component="Setup")
-                slot_receipts["external_data"] = {"source_system": ed_res["system_name"], "staged_anf": staged_anf}
+                tr_target = str(geom_cfg.get("external_data_target_component") or "Model")
+                tr_res = bridge.transfer_external_data_to_setup(
+                    str(ed_res["system_name"]), sys_name, target_component=tr_target
+                )
+                slot_receipts["external_data"] = {
+                    "source_system": ed_res["system_name"],
+                    "staged_anf": staged_anf,
+                    "target_component": tr_target,
+                    "transfer_receipt": tr_res,
+                }
 
             if manual_geometry:
                 # Skip automatic geometry creation; human supplies geometry during mandatory geometry pause
@@ -827,11 +936,13 @@ def execute_warpage_plan(
             try:
                 sv = bridge.save_project(wbpj_path=managed_wbpj, overwrite=True)
                 wbpj_hint = str((sv or {}).get("wbpj_path") or managed_wbpj)
-                plan["wbpj_path"] = wbpj_hint
-                request_record["wbpj_path"] = wbpj_hint
-                _write_json(os.path.join(out_dir_abs, "request_plan.json"), request_record)
             except Exception:
                 pass
+        # #15: Always sync resolved wbpj_path back to request_plan.json (both managed & reused projects)
+        if wbpj_hint:
+            plan["wbpj_path"] = wbpj_hint
+            request_record["wbpj_path"] = wbpj_hint
+            _write_json(os.path.join(out_dir_abs, "request_plan.json"), request_record)
 
         bootstrap_receipt = {
             "slot_ok": True,
@@ -845,20 +956,36 @@ def execute_warpage_plan(
         }
         slot_receipts["bootstrap"] = bootstrap_receipt
         _write_json(os.path.join(receipts_dir, "bootstrap.json"), bootstrap_receipt)
-        print(f"[PROG] bootstrap done: system={sys_name}, wbpj={wbpj_hint or '<unknown>'}, anf={bool(anf_raw)}, scdoc={has_scdoc}", flush=True)
+        _log_run("PROG", f"bootstrap done: system={sys_name}, wbpj={wbpj_hint or '<unknown>'}, anf={bool(anf_raw)}, scdoc={has_scdoc}")
 
         if "ed_materials" in slots:
             current_slot = "ed_materials"
-            print(f"[PROG] running slot: ed_materials (system={sys_name})", flush=True)
-            ed_snaps = []
-            for conv_mat in plan.get("_boundary_converted_materials") or []:
-                snap = bridge.ed_upsert_material(system_name=sys_name, **conv_mat)
-                ed_snaps.append(snap)
-            sync_res = bridge.sync_and_open_mechanical(system_name=sys_name)
-            ed_receipt = {"slot_ok": True, "slot": "ed_materials", "materials_synced": len(ed_snaps), "sync": sync_res}
-            slot_receipts["ed_materials"] = ed_receipt
-            _write_json(os.path.join(receipts_dir, "ed_materials.json"), ed_receipt)
-            _maybe_pause("ed_materials")
+            ed_rec_path = os.path.join(receipts_dir, "ed_materials.json")
+            if resume and "ed_materials" in completed_slots and os.path.isfile(ed_rec_path):
+                with open(ed_rec_path, "r", encoding="utf-8") as edf_prev:
+                    slot_receipts["ed_materials"] = json.load(edf_prev)
+                _log_run("PROG", "resume skipping completed slot: ed_materials")
+            else:
+                _log_run("PROG", f"running slot: ed_materials (system={sys_name})")
+                _notify_hud(f"正在同步 Engineering Data ({sys_name})", [255, 244, 206])
+                mats_blk = plan.get("materials") or {}
+                if mats_blk.get("import_xml_path") and hasattr(bridge, "ed_import_xml"):
+                    bridge.ed_import_xml(xml_path=str(mats_blk["import_xml_path"]), system_name=sys_name)
+                for del_m in (mats_blk.get("delete_materials") or []):
+                    if hasattr(bridge, "ed_delete_material"):
+                        bridge.ed_delete_material(material_name=str(del_m), system_name=sys_name)
+                ed_snaps = []
+                for conv_mat in plan.get("_boundary_converted_materials") or []:
+                    snap = bridge.ed_upsert_material(system_name=sys_name, **conv_mat)
+                    ed_snaps.append(snap)
+                if mats_blk.get("export_xml_path") and hasattr(bridge, "ed_export_xml"):
+                    bridge.ed_export_xml(xml_path=str(mats_blk["export_xml_path"]), system_name=sys_name)
+                sync_res = bridge.sync_and_open_mechanical(system_name=sys_name)
+                ed_receipt = {"slot_ok": True, "slot": "ed_materials", "materials_synced": len(ed_snaps), "sync": sync_res}
+                slot_receipts["ed_materials"] = ed_receipt
+                _write_json(ed_rec_path, ed_receipt)
+                _record_checkpoint("ed_materials", ed_rec_path, wbpj_val=wbpj_hint)
+                _maybe_pause("ed_materials")
 
         mech_slots = [s for s in slots if s in SB.VALID_MECH_SLOTS]
         wbpj_hint = str(
@@ -873,9 +1000,10 @@ def execute_warpage_plan(
             if resume and s_name in completed_slots and os.path.isfile(slot_out_path):
                 with open(slot_out_path, "r", encoding="utf-8") as rf_prev:
                     slot_receipts[s_name] = json.load(rf_prev)
-                print(f"[PROG] resume skipping completed slot: {s_name}", flush=True)
+                _log_run("PROG", f"resume skipping completed slot: {s_name}")
                 continue
-            print(f"[PROG] running slot: {s_name} (system={sys_name})", flush=True)
+            _log_run("SOLVE" if s_name == "solve" else "PROG", f"running slot: {s_name} (system={sys_name})")
+            _notify_hud(f"正在执行槽位: {s_name} ({sys_name})", [255, 244, 206])
             if s_name == "solve" and channel == "ws":
                 raise NotImplementedError("WS injection channel is reserved and not yet implemented; use --channel bridge.")
             if s_name == "solve":
@@ -914,6 +1042,30 @@ def execute_warpage_plan(
                 },
             )
             solve_start_ts = time.time() if s_name == "solve" else 0.0
+            wd_stop = threading.Event()
+            wd_thread: Optional[threading.Thread] = None
+            if s_name == "solve":
+                wd_interval = float((plan.get("solver") or {}).get("watchdog_interval_s", 300.0))
+                wd_stall_s = float((plan.get("solver") or {}).get("watchdog_stall_s", 600.0))
+                wd_solve_out = (plan.get("solver") or {}).get("solve_out_path") or resolve_solve_out_path(wbpj_hint, sys_name)
+
+                def _watchdog_loop() -> None:
+                    last_seen = time.time()
+                    last_sz = os.path.getsize(wd_solve_out) if (wd_solve_out and os.path.isfile(wd_solve_out)) else -1
+                    while not wd_stop.wait(max(0.05, wd_interval)):
+                        cur_sz = os.path.getsize(wd_solve_out) if (wd_solve_out and os.path.isfile(wd_solve_out)) else -1
+                        if cur_sz != last_sz and cur_sz >= 0:
+                            last_sz = cur_sz
+                            last_seen = time.time()
+                        elif (time.time() - last_seen) >= wd_stall_s:
+                            _log_run(
+                                "WARN",
+                                f"PROGRESS_STALL: solve has had no solve.out growth for {int(time.time() - last_seen)}s (path={wd_solve_out or 'unknown'})",
+                            )
+
+                if wd_interval > 0:
+                    wd_thread = threading.Thread(target=_watchdog_loop, name="solve_progress_watchdog", daemon=True)
+                    wd_thread.start()
             try:
                 resp = bridge.run_mech_slot(
                     slot_name=s_name,
@@ -985,8 +1137,30 @@ def execute_warpage_plan(
                     if s_name == "solve":
                         setattr(slot_err, "_hpc_info", hpc_info)
                     raise
+            finally:
+                wd_stop.set()
+                if wd_thread is not None:
+                    wd_thread.join(timeout=1.0)
             slot_receipts[s_name] = resp.get("slot_data") or resp
-            _record_checkpoint(s_name, slot_out_path)
+            _record_checkpoint(s_name, slot_out_path, wbpj_val=wbpj_hint)
+            # #14: Early fail-closed right after import_trace when --anf was requested (do NOT waste mesh/solve/results)
+            if s_name == "import_trace" and anf_raw:
+                tr_st = str((slot_receipts.get("import_trace") or {}).get("trace_status") or "")
+                if tr_st != "IMPORTED":
+                    _write_json(
+                        os.path.join(out_dir_abs, "fail_diag.json"),
+                        {
+                            "failure_category": "TRACE_NOT_IMPORTED",
+                            "failed_slot": "import_trace",
+                            "error": f"ANF '{anf_raw}' was requested, but import_trace returned trace_status='{tr_st}' (early abort before mesh/solve).",
+                            "external_data": slot_receipts.get("external_data"),
+                            "trace_candidates": (slot_receipts.get("import_trace") or {}).get("trace_candidates") or [],
+                            "tree_dump": (slot_receipts.get("import_trace") or {}).get("tree_dump") or [],
+                            "timestamp_utc": _utc_now_iso(),
+                        },
+                    )
+                    _log_run("FAIL", f"TRACE_NOT_IMPORTED (early abort at import_trace): trace_status={tr_st}")
+                    return EXIT_MODEL_AUDIT_FAIL
             _maybe_pause(s_name)
 
     except Exception as exec_err:
@@ -1084,6 +1258,13 @@ def execute_warpage_plan(
         sn_payload = json.load(sf)
     nodes = sn_payload.get("nodes") or []
     surf_metrics = M.compute_surface_metrics(nodes, quarter_symmetry=quarter_sym, nominal_xy_mm=nominal_span)
+    fit_info_real: Optional[Dict[str, Any]] = None
+    if len(nodes) >= 6:
+        try:
+            fit_info_real = M.fit_warpage_surface(nodes)
+            _write_json(fit_json_path, fit_info_real)
+        except Exception:
+            fit_info_real = None
 
     # Prefer Mechanical probe exact extrema while verifying consistency with point cloud
     uz_max_um = float(res_data.get("uz_max_um", surf_metrics["uz_max_um"]))
@@ -1132,11 +1313,12 @@ def execute_warpage_plan(
         real_mesh_3d = V3D.build_mock_mesh_3d(plan, nodes)
         _write_json(mesh_3d_path, real_mesh_3d)
 
-    v_meta_real = {
+    v_meta_real: Dict[str, Any] = {
         "case_id": case_id,
         "temp_c": temp_c,
         "tref_c": tref_c,
         "measure_surface": msurf,
+        "display_unit": display_unit,
         "uz_max_um": round(uz_max_um, 4),
         "uz_min_um": round(uz_min_um, 4),
         "uz_range_um": round(uz_range_um, 4),
@@ -1144,6 +1326,10 @@ def execute_warpage_plan(
         "mesh_nodes": int(res_data.get("mesh_nodes", 0)),
         "mesh_elements": int(res_data.get("mesh_elements", 0)),
     }
+    if clim_min_um is not None:
+        v_meta_real["clim_min_um"] = float(clim_min_um)
+    if clim_max_um is not None:
+        v_meta_real["clim_max_um"] = float(clim_max_um)
     V3D.export_warpage_html(real_mesh_3d, v_meta_real, html_3d_path)
     V3D.export_warpage_vtu(real_mesh_3d, vtu_3d_path)
     raw_png_views = res_data.get("png_views") or {}
@@ -1158,12 +1344,16 @@ def execute_warpage_plan(
         "tref_c": tref_c,
         "temp_c": temp_c,
         "measure_surface": msurf,
+        "display_unit": display_unit,
+        "clim_min_um": float(clim_min_um) if clim_min_um is not None else None,
+        "clim_max_um": float(clim_max_um) if clim_max_um is not None else None,
         "uz_max_um": round(uz_max_um, 4),
         "uz_min_um": round(uz_min_um, 4),
         "uz_range_um": round(uz_range_um, 4),
         "signed_bow_um": surf_metrics["signed_bow_um"],
         "best_fit_plane_range_um": surf_metrics["best_fit_plane_range_um"],
         "best_fit_plane_rms_um": surf_metrics["best_fit_plane_rms_um"],
+        "fit": fit_info_real,
         "diagnostic_all_bodies": res_data.get("diagnostic_all_bodies", {}),
         "mesh_fingerprint": {
             "nodes": int(res_data.get("mesh_nodes", 0)),
@@ -1182,6 +1372,8 @@ def execute_warpage_plan(
         "unit_warnings": unit_warnings,
     }
     _write_json(result_json_path, result_payload)
+    _log_run("STAGE", f"done case={case_id} status={overall_status} uz_range_um={round(uz_range_um, 4)}")
+    _notify_hud(f"任务完成: {case_id} ({overall_status})", [226, 245, 233], log_evt=True)
     return EXIT_OK if overall_status == "PASS" else EXIT_MODEL_AUDIT_FAIL
 
 
@@ -1381,6 +1573,9 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
             metro_blk["clim_min_um"] = float(args.clim_min)
         if args.clim_max is not None:
             metro_blk["clim_max_um"] = float(args.clim_max)
+    if args.unit:
+        raw_plan.setdefault("metrology", {})["display_unit"] = str(args.unit)
+        raw_plan.setdefault("solver", {})["result_unit"] = str(args.unit)
     raw_plan.setdefault("solve", {})["channel"] = args.channel
     raw_plan.setdefault("lifecycle", {})["mode"] = args.mode
 

@@ -328,6 +328,12 @@ class TuneSession:
             else:
                 raise ValueError(f"Unsupported command: {cmd_id}")
 
+            cmd_spec = (self.catalog.get("commands") or {}).get(cmd_id) or {}
+            rb_meta = cmd_spec.get("readback")
+            rb_reliable = True
+            if isinstance(rb_meta, dict) and rb_meta.get("reliable") is False:
+                rb_reliable = False
+
             row = {
                 "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "cmd_id": cmd_id,
@@ -336,7 +342,10 @@ class TuneSession:
                 "source": effective_source,
                 "before": before,
                 "after": after,
+                "readback_reliable": rb_reliable,
             }
+            if not rb_reliable:
+                row["readback_warning"] = "[readback: unreliable - for reference only]"
             self._append_tune_row(row)
             if self.mode == "attach" or IL.is_math_write(cmd_id) or cmd_id == "set_cores":
                 IL.append_interrupt(
@@ -427,6 +436,7 @@ def _self_test() -> int:
         sess = TuneSession.open_standalone(os.path.join(td, "proj"), bridge=b)
         r_cte = sess.exec_command("set_cte", {"material_name": "EMC_A01", "temp_c": 25.0, "cte_ppm": 13.0})
         assert r_cte["status"] == "OK" and abs(r_cte["after"]["cte_ppm"] - 13.0) < 1e-6
+        assert r_cte.get("readback_reliable") is True and "readback_warning" not in r_cte
         # Forbid Tref edit
         r_tref = sess.exec_command("set_env_temp", {"tref_c": 160.0})
         assert r_tref["status"] == "REJECTED" and "TREF_FORBIDDEN" in r_tref["reason"]
@@ -449,7 +459,10 @@ def _self_test() -> int:
         assert att.exec_command("set_env_temp", {"temp_c": 250.0}, leg="leg20")["status"] == "REJECTED"
         with open(os.path.join(ddir, "pause_request"), "w", encoding="utf-8") as pq:
             pq.write('{"stop_at": "solve"}')
-        assert att.exec_command("set_env_temp", {"temp_c": 250.0}, leg="leg20")["status"] == "OK"
+        r_env = att.exec_command("set_env_temp", {"temp_c": 250.0}, leg="leg20")
+        assert r_env["status"] == "OK"
+        assert r_env.get("readback_reliable") is False
+        assert r_env.get("readback_warning") == "[readback: unreliable - for reference only]"
         # Detach never touches project
         assert att.detach()["touched_project"] is False
     finally:

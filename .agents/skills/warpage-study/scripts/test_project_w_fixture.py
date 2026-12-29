@@ -43,9 +43,11 @@ if os.path.isdir(_ATOMS_DIR) and _ATOMS_DIR not in sys.path:
     sys.path.insert(0, _ATOMS_DIR)
 try:
     import metrics_atoms as MA
+    import slot_bundler as SB
     import warpage_pipeline as WP
 except ImportError:
     MA = None  # type: ignore[assignment]
+    SB = None  # type: ignore[assignment]
     WP = None  # type: ignore[assignment]
 
 
@@ -180,7 +182,13 @@ class TestProjectWBenchmarkFixture(unittest.TestCase):
                 uz = 20.0 + 1.5 * float(cte_ppm) + offset
             else:
                 uz = 12.0 - 0.24 * float(cte_ppm) + offset
-            return {"status": "PASS", "uz_range_um": round(uz, 4), "signed_bow_um": round(-0.8 * uz, 4), "mesh_nodes": 600000}
+            return {
+                "status": "PASS",
+                "uz_range_um": round(uz, 4),
+                "signed_bow_um": round(-0.8 * uz, 4),
+                "fit": {"r2": 0.9992, "rms_um": 0.145, "sign": "frown"},
+                "mesh_nodes": 600000,
+            }
 
         cfg: Dict[str, Any] = {
             "measured_source": "Shadow Moire 15-sample |warpage| median (Lab W)",
@@ -229,6 +237,28 @@ class TestProjectWBenchmarkFixture(unittest.TestCase):
         self.assertIn("CALIBRATED", md)
         self.assertIn("ppm/℃", md)
         self.assertIn("1/℃", md)
+        self.assertIn("Q0", md)
+        self.assertIn("Q4", md)
+
+        # Verify per-round report (g) + run_log.txt + iteration_plan.csv exist & include fit R² + ΔCTE + links
+        direct_dir = os.path.join(self.proj, "03_runs", "direct")
+        self.assertTrue(os.path.isfile(os.path.join(direct_dir, "iteration_plan.csv")))
+        self.assertTrue(os.path.isfile(os.path.join(direct_dir, "run_log.txt")))
+        r2_md_path = os.path.join(direct_dir, "round_T30_r2_report.md")
+        self.assertTrue(os.path.isfile(r2_md_path))
+        with open(r2_md_path, "r", encoding="utf-8") as rf:
+            r2_txt = rf.read()
+        self.assertIn("R²=0.9992", r2_txt)
+        self.assertIn("-3.0000", r2_txt)  # ΔCTE = 15 - 18 = -3.0
+        self.assertIn("warpage_3d.html", r2_txt)
+        # Also written inside solves/<rkey>/round_report.md
+        solves_dir = os.path.join(direct_dir, "solves")
+        sub_reports = [
+            os.path.join(solves_dir, d, "round_report.md")
+            for d in os.listdir(solves_dir)
+            if os.path.isfile(os.path.join(solves_dir, d, "round_report.md"))
+        ]
+        self.assertGreaterEqual(len(sub_reports), 4)
 
         # Resume check: re-running same project MUST reuse cached solves & NOT charge budget again!
         st_before = O._read_json(os.path.join(self.proj, "02_state", "state.json"))
@@ -270,6 +300,123 @@ class TestProjectWBenchmarkFixture(unittest.TestCase):
         </WorkbenchProject>"""
         ok, errs = DB.verify_chain_topology_xml(chain_xml, ["SYS", "SYS 1", "SYS 2"])
         self.assertTrue(ok, errs)
+
+    def test_project_w_trace_params_hpc_no_remap_resume_and_19body_mismatch(self) -> None:
+        # Assertion (j): 19-body body_map deliberate mismatch caught naming the mismatched body
+        bm_bad = build_project_w_19_body_map()
+        bm_bad["Sub_Cu_L3"] = ""  # missing/unmapped material
+        ok_bad, errs_bad = PH.material_audit([{"material_name": "MOLD_COMP"}], bm_bad)
+        self.assertFalse(ok_bad)
+        self.assertTrue(any("Sub_Cu_L3" in e for e in errs_bad), errs_bad)
+
+        if SB is None or WP is None:
+            return
+
+        # Assertion (a): trace modeling 3 params consumed in bundled import_trace script
+        plan_tr = WP.load_default_plan()
+        plan_tr["materials"]["trace_material"] = "Copper_Trace"
+        plan_tr["trace"] = {"trace_discretization": "Element", "trace_scope_all_bodies": True}
+        code_tr = SB.bundle_mech_slot("import_trace", plan_tr, os.path.join(self.tmpdir, "it.json"))
+        self.assertIn("Copper_Trace", code_tr)
+        self.assertIn("trace_discretization", code_tr)
+        self.assertIn("trace_scope_all_bodies", code_tr)
+        self.assertIn("_apply_trace_settings", code_tr)
+
+        # Assertions (b) & (h): HPC 10/8->8 autofix retry slots exclude import_trace/mesh (no re-mapping!)
+        # + --resume with wbpj_path in checkpoint calls open_project and skips completed slots
+        wbpj_file = os.path.join(self.tmpdir, "proj_w.wbpj")
+        with open(wbpj_file, "w", encoding="utf-8") as wf:
+            wf.write("<WorkbenchProject/>")
+        mech_dir = os.path.join(self.tmpdir, "proj_w_files", "dp0", "SYS", "MECH")
+        os.makedirs(mech_dir, exist_ok=True)
+        solve_out_p = os.path.join(mech_dir, "solve.out")
+
+        called_slots: List[str] = []
+        opened_wbpjs: List[str] = []
+        solve_attempts = [0]
+
+        class _FakeHPCResumeBridge:
+            def ping(self) -> Dict[str, Any]:
+                return {"pong": True}
+
+            def open_project(self, path: str) -> Dict[str, Any]:
+                opened_wbpjs.append(path)
+                return {"opened": True, "wbpj_path": path}
+
+            def inspect_project(self) -> Dict[str, Any]:
+                return {"systems": [{"name": "SYS"}], "wbpj_path": wbpj_file}
+
+            def hud_status(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def log_event(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def run_mech_slot(self, slot_name: str, script_code: str, result_file: str, **kwargs: Any) -> Dict[str, Any]:
+                called_slots.append(slot_name)
+                if slot_name == "solve" and solve_attempts[0] == 0:
+                    solve_attempts[0] += 1
+                    with open(solve_out_p, "w", encoding="utf-8") as sf:
+                        sf.write("ANSYS LICENSE MANAGER ERROR: Not enough Ansys Mechanical APDL - HPC licenses 10/8\nwhybad= -1070\n")
+                    raise RuntimeError("An unknown error occurred during solution...")
+                if slot_name == "results":
+                    sn_p = os.path.join(os.path.dirname(os.path.dirname(result_file)), "surface_nodes.json")
+                    pts = [[ix * 0.5, iy * 0.5, 0.0, 20.0 - 0.5 * (ix * ix + iy * iy)] for ix in range(5) for iy in range(5)]
+                    with open(sn_p, "w", encoding="utf-8") as snf:
+                        json.dump({"nodes": pts}, snf)
+                    return {"slot_data": {"slot_ok": True, "uz_max_um": 20.0, "uz_min_um": 4.0, "uz_range_um": 16.0, "mesh_nodes": 1000, "mesh_elements": 200, "thermal_condition_count": 1}}
+                return {"slot_data": {"slot_ok": True}}
+
+        run_dir = os.path.join(self.tmpdir, "run_hpc_resume")
+        os.makedirs(os.path.join(run_dir, "slot_receipts"), exist_ok=True)
+        for prev_s in ("ed_materials", "import_trace", "mesh"):
+            with open(os.path.join(run_dir, "slot_receipts", f"{prev_s}.json"), "w", encoding="utf-8") as pf:
+                json.dump({"slot_ok": True, "slot": prev_s, "material_audit_verdict": "VERIFIED"}, pf)
+        with open(os.path.join(run_dir, "checkpoint_manifest.json"), "w", encoding="utf-8") as cf:
+            json.dump(
+                {
+                    "wbpj_path": wbpj_file,
+                    "completed_slots": {
+                        "ed_materials": os.path.join(run_dir, "slot_receipts", "ed_materials.json"),
+                        "import_trace": os.path.join(run_dir, "slot_receipts", "import_trace.json"),
+                        "mesh": os.path.join(run_dir, "slot_receipts", "mesh.json"),
+                    },
+                },
+                cf,
+            )
+
+        plan_hpc = WP.load_default_plan()
+        plan_hpc["solver"]["cores"] = 10
+        plan_hpc["solver"]["hpc_precheck"] = False
+        plan_hpc["solver"]["allow_safe_core_fallback"] = True
+        plan_hpc["metrology"]["clim_min_um"] = -25.0
+        plan_hpc["metrology"]["clim_max_um"] = 25.0
+        rc = WP.execute_warpage_plan(
+            raw_plan=plan_hpc,
+            out_dir=run_dir,
+            mock=False,
+            client=_FakeHPCResumeBridge(),
+            resume=True,
+        )
+        self.assertEqual(rc, 0)
+        # Resume called open_project with checkpoint's wbpj_path & skipped import_trace/mesh (no re-mapping!)
+        self.assertEqual(opened_wbpjs, [wbpj_file])
+        self.assertNotIn("import_trace", called_slots)
+        self.assertNotIn("mesh", called_slots)
+        # Autofix ran settings + solve retry at 8 cores (max(4, min(10, 8)) = 8)
+        with open(os.path.join(run_dir, "autofix_note.json"), "r", encoding="utf-8") as af:
+            note = json.load(af)
+        self.assertEqual(note["original_cores"], 10)
+        self.assertEqual(note["fallback_cores"], 8)
+        self.assertEqual(note["avail"], 8)
+        # Verify fit.json & clim_min_um/clim_max_um in result.json & HTML
+        self.assertTrue(os.path.isfile(os.path.join(run_dir, "fit.json")))
+        with open(os.path.join(run_dir, "result.json"), "r", encoding="utf-8") as rf:
+            res = json.load(rf)
+        self.assertIsNotNone(res.get("fit"))
+        self.assertEqual(res.get("clim_min_um"), -25.0)
+        self.assertEqual(res.get("clim_max_um"), 25.0)
+        self.assertTrue(os.path.isfile(os.path.join(run_dir, "run_log.txt")))
 
 
 if __name__ == "__main__":

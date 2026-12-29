@@ -219,6 +219,52 @@ class Ansys2020BridgeClient:
             params["system_name"] = system_name
         return self.call_action("ed_set_cte_point", params)
 
+    def ed_delete_material(
+        self,
+        material_name: str,
+        system_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Delete a material from Engineering Data."""
+        params: Dict[str, Any] = {"material_name": material_name}
+        if system_name:
+            params["system_name"] = system_name
+        return self.call_action("ed_delete_material", params)
+
+    def ed_import_xml(
+        self,
+        xml_path: str,
+        system_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Import materials from an Ansys Engineering Data MatML XML file."""
+        params: Dict[str, Any] = {"xml_path": xml_path}
+        if system_name:
+            params["system_name"] = system_name
+        return self.call_action("ed_import_xml", params)
+
+    def ed_export_xml(
+        self,
+        xml_path: str,
+        system_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Export Engineering Data materials to a MatML XML file."""
+        params: Dict[str, Any] = {"xml_path": xml_path}
+        if system_name:
+            params["system_name"] = system_name
+        return self.call_action("ed_export_xml", params)
+
+    def refresh_models(
+        self,
+        system_names: Optional[List[str]] = None,
+        system_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Refresh Workbench-side Model component(s) without opening Mechanical or using exec_custom_script."""
+        params: Dict[str, Any] = {}
+        if system_names is not None:
+            params["system_names"] = list(system_names)
+        if system_name is not None:
+            params["system_name"] = system_name
+        return self.call_action("refresh_models", params)
+
     # ------------------------------------------------------------------
     # Geometry & Mechanical Slot Execution
     # ------------------------------------------------------------------

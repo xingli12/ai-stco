@@ -229,6 +229,58 @@ class TestDirectBuildAndWatchRun(unittest.TestCase):
         self.assertFalse(ctl.is_paused())
         self.assertFalse(os.path.exists(os.path.join(direct_dir, "pause_request")))
 
+    def test_incremental_log_tailer_and_waiting_slot_continue(self) -> None:
+        direct_dir = os.path.join(self.tmpdir, "hud_tail")
+        os.makedirs(direct_dir, exist_ok=True)
+        log_path = os.path.join(direct_dir, "run_log.txt")
+        tailer = WR.IncrementalLogTailer(max_lines=40)
+
+        # 1) Incremental append & StepLabel extraction
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write("2026-12-29T10:00:00Z [STAGE] bootstrap\n")
+            f.write("2026-12-29T10:00:01Z [SOLVE] running T25C\n")
+        r1 = tailer.poll(log_path)
+        self.assertTrue(r1["changed"])
+        self.assertIn("[SOLVE] running T25C", r1["current_step"])
+        self.assertEqual(len(r1["lines"]), 2)
+
+        # Second poll with no new bytes -> changed=False
+        r2 = tailer.poll(log_path)
+        self.assertFalse(r2["changed"])
+
+        # 2) Append >40 lines -> capped at 40
+        with open(log_path, "a", encoding="utf-8") as f:
+            for i in range(45):
+                f.write(f"2026-12-29T10:01:{i:02d}Z [PROG] step {i}\n")
+        r3 = tailer.poll(log_path)
+        self.assertTrue(r3["changed"])
+        self.assertEqual(len(r3["lines"]), 40)
+        self.assertIn("step 44", r3["current_step"])
+
+        # 3) New-round marker clears prior lines
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write("2026-12-29T10:05:00Z === ROUND T250C r2 ===\n")
+            f.write("2026-12-29T10:05:01Z [PAUSE] waiting_ed_materials.flag\n")
+        r4 = tailer.poll(log_path)
+        self.assertEqual(len(r4["lines"]), 2)
+        self.assertIn("[PAUSE]", r4["current_step"])
+
+        # 4) File truncation resets byte cursor
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write("2026-12-29T10:06:00Z [IRQ] resumed\n")
+        r5 = tailer.poll(log_path)
+        self.assertEqual(len(r5["lines"]), 1)
+        self.assertIn("[IRQ] resumed", r5["current_step"])
+
+        # 5) Single-run waiting_<slot>.flag -> click_resume creates continue_<slot>.flag
+        wf = os.path.join(direct_dir, "waiting_ed_materials.flag")
+        with open(wf, "w", encoding="utf-8") as f:
+            f.write("WAIT\n")
+        ctl = WR.RunMonitorController(direct_dir)
+        self.assertTrue(ctl.is_paused())
+        self.assertTrue(ctl.click_resume())
+        self.assertTrue(os.path.isfile(os.path.join(direct_dir, "continue_ed_materials.flag")))
+
 
 if __name__ == "__main__":
     unittest.main()

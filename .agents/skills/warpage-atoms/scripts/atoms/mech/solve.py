@@ -31,12 +31,30 @@ def _run_slot(cfg):
     ddz_all.NormalOrientation = NormalOrientationType.ZAxis
     ddz_all.Location = all_sel
 
+    solve_cfg = cfg.get("solve") or {}
+    solver_cfg = cfg.get("solver") or {}
+    add_eqv = bool(solve_cfg.get("add_equivalent_stress", solver_cfg.get("add_equivalent_stress", False)))
+    eqv_obj = None
+    if add_eqv:
+        try:
+            eqv_obj = analysis.Solution.AddEquivalentStress()
+            eqv_obj.Name = "AI_EqvStress_All"
+            eqv_obj.Location = all_sel
+        except Exception:
+            eqv_obj = None
+
     analysis.Solve(True)
 
     sol_state = str(analysis.Solution.ObjectState)
     # Verify numerical availability on primary probe
     max_um = _quantity_to_um(ddz_surf.Maximum)
     min_um = _quantity_to_um(ddz_surf.Minimum)
+    eqv_max_mpa = None
+    if eqv_obj is not None:
+        try:
+            eqv_max_mpa = float(eqv_obj.Maximum.Value)
+        except Exception:
+            eqv_max_mpa = None
     try:
         ddz_surf.Activate()
     except Exception:
@@ -52,5 +70,7 @@ def _run_slot(cfg):
         "preview_uz_min_um": min_um,
         "preview_uz_range_um": max_um - min_um,
         "solid_bodies_in_all_probe": body_count,
+        "add_equivalent_stress": add_eqv,
+        "equivalent_stress_max": eqv_max_mpa,
     }
 '''

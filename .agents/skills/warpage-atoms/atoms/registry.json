@@ -12,10 +12,19 @@
   "atoms": {
     "ed_materials": {
       "slot": "ed_materials",
-      "intent": "Upsert temperature-dependent SIP materials in Workbench Engineering Data (CTE externally in ppm/C).",
+      "intent": "Upsert/manage temperature-dependent SIP materials in Workbench Engineering Data (CTE externally in ppm/C).",
       "requires": [],
       "idempotent": true,
       "verified": true,
+      "bridge_operations": [
+        "list_materials",
+        "ed_upsert_material",
+        "ed_get_material_snapshot",
+        "ed_set_cte_point",
+        "ed_delete_material",
+        "ed_import_xml",
+        "ed_export_xml"
+      ],
       "params": {
         "tref_c": {
           "type": "number",
@@ -29,6 +38,20 @@
         "definitions": {
           "type": "array",
           "required": true
+        },
+        "import_xml_path": {
+          "type": "string",
+          "required": false,
+          "ascii_only": true
+        },
+        "delete_materials": {
+          "type": "array",
+          "required": false
+        },
+        "export_xml_path": {
+          "type": "string",
+          "required": false,
+          "ascii_only": true
         }
       }
     },
@@ -244,7 +267,7 @@
     },
     "results": {
       "slot": "results",
-      "intent": "Extract single-surface directional Z warpage, signed bow, 3D WebGL HTML, VTU, and 4-view PNGs.",
+      "intent": "Extract single-surface directional Z warpage, signed bow, quadratic surface fit (fit.json), 3D WebGL HTML, VTU, and 4-view PNGs.",
       "requires": [
         "solve"
       ],
@@ -270,7 +293,15 @@
           "default": "bottom",
           "required": false
         },
-        "unit": {
+        "clim_min_um": {
+          "type": "number",
+          "required": false
+        },
+        "clim_max_um": {
+          "type": "number",
+          "required": false
+        },
+        "display_unit": {
           "type": "enum",
           "values": [
             "um",

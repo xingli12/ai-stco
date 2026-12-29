@@ -817,17 +817,21 @@ function rebuildBuffers() {
   if (minX <= maxX) {
     bboxCenter = [0.5 * (minX + maxX), 0.5 * (minY + maxY), 0.5 * (minZ + maxZ)];
     bboxRadius = Math.max(0.5 * Math.hypot(maxX - minX, maxY - minY, maxZ - minZ), 1.0);
-    curMinUz = minUz;
-    curMaxUz = maxUz;
+    const hasClimMin = (typeof META.clim_min_um === "number" && isFinite(META.clim_min_um));
+    const hasClimMax = (typeof META.clim_max_um === "number" && isFinite(META.clim_max_um));
+    curMinUz = hasClimMin ? META.clim_min_um : minUz;
+    curMaxUz = hasClimMax ? META.clim_max_um : maxUz;
   }
   const cbTitleEl = document.getElementById("cbTitle");
   const cbNoteEl = document.getElementById("cbScopeNote");
+  const unitTag = (META.display_unit === "mm") ? "mm (internal μm)" : "μm";
+  const climTag = (typeof META.clim_min_um === "number" || typeof META.clim_max_um === "number") ? " [固定色阶]" : "";
   if (cbTitleEl && cbNoteEl) {
     if (scope === "measure") {
-      cbTitleEl.textContent = "UZ Contour (μm) · 单测量面主口径";
+      cbTitleEl.textContent = `UZ Contour (${unitTag})${climTag} · 单测量面主口径`;
       cbNoteEl.textContent = "当前色标与上方单测量面主口径 KPI 一致";
     } else {
-      cbTitleEl.textContent = "UZ Contour (μm) · 全模型诊断参考";
+      cbTitleEl.textContent = `UZ Contour (${unitTag})${climTag} · 全模型诊断参考`;
       cbNoteEl.textContent = "图例为全模型极值；主口径以上方单测量面 KPI 为准";
     }
   }

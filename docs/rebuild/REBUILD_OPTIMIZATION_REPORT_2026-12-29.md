@@ -152,3 +152,79 @@ exited 0 (40s)
 - `warpage-study` 的 `phases.py` 保留轻量 CLI（`check-evidence` / `check-materials`），原三阶段流程等价映射已写入 `skills/warpage-study/SKILL.md`；`coupling.py`、`refresh.py`、`scaffold.py` 明确标注为**仅库原语（无独立 CLI）**。
 - **`--channel ws` 大网格风险与切换方案（P2-11）**：当前维持显式 fail-closed 拒止（`NOT_IMPLEMENTED`），主通道为同步 `SendCommand`（已在 A-01 小模型验证稳定）；若后续在 40μm 超大网格出现 Mechanical UI 线程死锁，只需在 `warpage_pipeline.py` 的 `solve` 槽 `if s_name == "solve" and channel == "ws":` 分发点接入 `ws_channel.py`（`ws_inject.ps1` + `py_ws_inject.py`），不改上游契约。
 - **已完成真机验证（批 2）**：2-leg 链式 `direct_build → calib_direct` 实桥全链（含复用系统、`prep_needed` 两分支、WB 侧 `Model.Refresh()`、预算只扣 1、`restore` 基线核对、`report.py build` 非 mock）+ `AddSymmetryRegion`（`sym_fallback=[]`）+ `resolve_lmutil_exe()` 均已在本地 Ansys 2020 R2 实测通过（见 §3.7）。共享机 `10/8` 真实撞池与真实 `.anf` / 无 NS `.scdoc` 仍待主线侧复测确认。
+
+---
+
+## 3.10 HUD 日志链、12 处消费链修复、全仓写入-读取成对审计与 Project W 夹具升级
+
+本轮修复了 HUD 滚动日志链（`CopilotHudForm` `StepLabel` + 40 行字节游标 `LogBox` + 4 态着色；`warpage_pipeline.py` & `calib_direct.py` 同步写 `run_log.txt` 并调 `hud_status`/`log_event`）以及全部 12 处“注册了但消费链断裂”缺口（并顺带在成对审计中挖出并补齐了 `settings.large_deflection` 与 `solve.add_equivalent_stress` 两处死参数，实现 **`registry.json` 零死参数**）。
+
+### 全仓写入方→读取方成对审计表
+
+#### (1) `atoms/registry.json` 参数消费矩阵（31/31 全绿，0 dead）
+
+| 参数 (`slot.param`) | 写入/声明位置 | 消费读取位置 | 状态 |
+|---|---|---|---|
+| `ed_materials.tref_c` / `definitions` | `gen_registry.py` / `warpage_pipeline.py:400,422` | `warpage_pipeline.py:969` (`ed_upsert_material`) | `ok` |
+| `ed_materials.import_xml_path` / `delete_materials` / `export_xml_path` | `gen_registry.py` | `warpage_pipeline.py:962-971` → `bridge_server.wbjn` (`ed_import_xml`/`ed_delete_material`/`ed_export_xml`) | `fixed` |
+| `import_trace.body_map` / `body_materials` / `layer_materials` | `warpage_pipeline.py:410-411` | `atoms/mech/import_trace.py:169` | `ok` |
+| `import_trace.symmetry_type` | `default_plan.json` / `gen_registry.py` | `atoms/mech/import_trace.py:33` | `ok` |
+| `import_trace.trace_material` / `trace_discretization` / `trace_scope_all_bodies` | `warpage_pipeline.py:1541` (`--trace-mat`) / `plan.trace` | `atoms/mech/import_trace.py:100-137` (`_apply_trace_settings`) | `fixed` |
+| `import_trace.anf_path` / `scdoc_path` | `warpage_pipeline.py:1522-1531` | `warpage_pipeline.py:875-907` | `ok` |
+| `mesh.element_size_mm` / `element_order` / `resolution` / `transition` / `span_angle_center` | `warpage_pipeline.py:1532-1535` | `atoms/mech/mesh.py:11-50` | `ok` |
+| `settings.temp_c` / `tref_c` / `cores` / `result_unit` / `save_after_solution` / `large_deflection` / `quarter_symmetry` | `warpage_pipeline.py:1536-1549` | `atoms/mech/settings.py:10-48` & `warpage_pipeline.py:668` | `fixed` |
+| `solve.channel` / `autofix` / `add_equivalent_stress` | `warpage_pipeline.py:1550` / `plan.solve` | `warpage_pipeline.py:579,1091` & `atoms/mech/solve.py:34-43` | `fixed` |
+| `results.measure_surface` / `dd_scope` / `clim_min_um` / `clim_max_um` / `display_unit` | `warpage_pipeline.py:1538-1549` | `atoms/mech/results.py` & `viewer_3d.py:818-830` | `fixed` |
+
+#### (2) 核心产物文件写入方→读取方矩阵
+
+| 产物文件 | 写入方 | 读取/消费方 | 状态 |
+|---|---|---|---|
+| `<run_dir>/run_log.txt` | `warpage_pipeline.py:_log_run` / `calib_direct.py` | `bridge_server.wbjn:CopilotHudForm.RefreshLog` / `watch_run.py:IncrementalLogTailer` | `fixed` |
+| `checkpoint_manifest.json` (含 `wbpj_path`) | `warpage_pipeline.py:_record_checkpoint` | `warpage_pipeline.py` `--resume` (`launch_managed_wb` / `open_project`) | `fixed` |
+| `fit.json` & `result.json["fit"]` | `warpage_pipeline.py` (`M.fit_warpage_surface`) | `calib_direct.py` (`round_T<t>_r<r>_report.md` & `solves/<rkey>/round_report.md`) | `fixed` |
+| `round_T<t>_r<r>_report.md` & `solves/<rkey>/round_report.md` | `calib_direct.py` (含 `signed_bow`, `fit R²`, `ΔCTE/ΔSim`, 相对链接) | 人工审阅 & `test_project_w_fixture.py` | `fixed` |
+| `waiting_<slot>.flag` / `continue_<slot>.flag` / `pause_request` | `warpage_pipeline.py` / `watch_run.py` / `warpage_tune.py` | `bridge_server.wbjn:CopilotHudForm` / `calib_direct.py:pause_checkpoint_gate` | `ok` |
+| `slot_receipts/hpc_precheck.json` / `bootstrap.json` / `close_report.json` / `autofix_note.json` / `fail_diag.json` | `warpage_pipeline.py` | `result.json` / 诊断与验收脚本 | `ok` |
+| `assist_session.json` / `project_summary.json` | `ai_assist.py:open_assist_session` / `inspect_assist_project` | `ai_assist.py:assert_own_bridge` (PID 子树归属校验) | `fixed` |
+
+#### (3) `bridge_server.wbjn::ACTION_HANDLERS` 调用方矩阵
+
+- 全部 35 个已注册 action 均有对应调用方：`ai_controller/ansys_client.py` 覆盖 34 个，别名 `open_wbpj` 由 `warpage-tune/scripts/session.py` 消费；新增 `refresh_models` 由 `calib_direct.py:_live_refresh()` 优先调用（与 `ANSYS_BRIDGE_ALLOW_CUSTOM_EXEC=0` 解耦）；`ed_delete_material`/`ed_import_xml`/`ed_export_xml` 由 `warpage_pipeline.py` `ed_materials` 槽消费；`build_demo_beam_in_spaceclaim`/`setup_and_solve_beam`/`inspect_mechanical`/`create_isotropic_material`/`reset_project`/`get_status`/`hud_continue_click`/`set_human_hold`/`close_spaceclaim` 供交互调试与独立测试调用。
+
+### Project W 脱敏全链夹具 (`test_project_w_fixture.py`) 10 项断言覆盖 (`a`–`j`)
+
+- `(a)` trace 3 参数进入 `bundle_mech_slot("import_trace")` 并调用 `_apply_trace_settings`
+- `(b)` HPC `10/8→8` 重试跳过 `import_trace`/`mesh`（零重映射）+ `--resume` 从 `checkpoint_manifest.json` 读 `wbpj_path` 调 `open_project` 并跳过已完成槽、预算不重复扣
+- `(c)` 底面 44.22 mm² 内窗 vs 4.78 mm² 外框 rim 选面 + 1/4 对称 `0.90*Hx` `signed_bow`
+- `(d)` 30℃ Mold (+CTE) 与 260℃ NegCTE (-CTE) 双温度独立标定 + ≥2 点线性估计器 + 互不污染
+- `(e)` 验证腿门禁放行 DOE + `FINAL` vs `FORCED_BY_USER` 物理隔离
+- `(f)` 基线 CTE 恢复 + WB 侧 `Model.Refresh()` + 快照核对 + `clean_saved=True`
+- `(g)` 完整报告（`ppm/℃` & `1/℃` 并列、Q0–Q4、`round_T30_r2_report.md` & `solves/<rkey>/round_report.md` 含 `fit R²` / `ΔCTE` / 产物链接、`iteration_plan.csv`、`run_log.txt`）
+- `(h)` HPC `10/8→8` `solve.out` 动态降核守卫
+- `(i)` 3 厚度变体（0.39/0.42/0.46 mm）1-to-1 ED 链式共享 XML (`<DataSharedFrom>`)
+- `(j)` 19 体 `body_map` 故意错配（`Sub_Cu_L3`）被 `material_audit` 拦截并点名报错
+
+### 本机 Ansys 2020 R2 真机验证结果（2026-12-29）
+
+1. **`--manage-wb --no-auto` 全 6 槽 HUD 滚动日志 + Continue 按钮 + 新产物（PASS，`rc=0`，`132.65s`）**：
+   - 运行目录：`C:\Users\ADMINI~1\AppData\Local\Temp\lv_hud_opn_odxg`（端口 `18180`）
+   - 6 个 `waiting_<slot>.flag`（`ed_materials` / `import_trace` / `mesh` / `settings` / `solve` / `results`）全部触发并经真实 `bridge.hud_continue_click()` 推进（`hud_clicks_count=6`，`continued: True`）；
+   - `get_status().recent_events` 实时记录全部 HUD 状态与暂停/恢复事件；
+   - `run_log.txt` 完整写入 21 行 `[STAGE]/[PROG]/[PAUSE]/[IRQ]` 时间戳日志；
+   - `request_plan.json` 已回写 `wbpj_path`（**#15 闭环**）；
+   - `fit.json` 与 `result.json["fit"]` 均已自动生成：**`R²=0.999339`, `RMS=0.362069 μm`**（**P1-6 闭环**）；
+   - `result.json` 含 `clim_min_um=-35.0`, `clim_max_um=35.0`, `display_unit="um"`, `uz_range_um=60.6047`, `signed_bow_um=-52.5074`；
+   - `slot_receipts/import_trace.json` 含 `tree_dump`（**33 个 Model 子树节点**，**#14 诊断能力闭环**）；
+   - `close_report.json`：`shutdown_sent=true, exited_gracefully=false, force_killed=true, terminated_own_pid=20132`（自有 PID 干净退出）。
+
+2. **桥新动作真机验证：`ed_export_xml` / `ed_delete_material` / `ed_import_xml` + `refresh_models` + `hud_status`（PASS，`51s`）**：
+   - 真机实测发现 Ansys 2020 R2 的 `DataContainerReference` 无 `.Export()` 方法，已当场修复为原生 API 优先 + `xml_snapshot_fallback`（.NET `XmlDocument` 结构化 XML 导出/导入往返）；
+   - 复测实测：`ed_export_xml`（`exported=true`, `method="xml_snapshot_fallback"`）→ `ed_delete_material`（`deleted=true`）→ `ed_import_xml`（`imported=true`, `added_materials=["LV_TMP_MAT"]`, `total_materials=2`）往返闭环通过；
+   - `refresh_models(system_names=["SYS"])`：`errors=[]`, `refreshed=["SYS"]`, `count=1`（与 `ANSYS_BRIDGE_ALLOW_CUSTOM_EXEC=0` 解耦，不调用 `Model.RefreshMaterials()`）；
+   - `hud_status` 同步记入 `get_status().recent_events`（`hud_event_recorded=true`）。
+
+3. **待主线回传验证项**：
+   - 本机仓库无真实 `.anf` / `.scdoc` 夹具，未伪造 `.anf` 实测。`tool_transfer_external_data_to_setup` 已改为先 `Refresh()+Update(AllDependencies=True)` 再连线至 `"Model"`（并保留 `external_data_target_component` 可配），`TRACE_NOT_IMPORTED` 已提前至 `import_trace` 槽完成瞬间 fail-closed（`rc=3`），并附 `tree_dump` 供主线用真实 `.anf` 复测定位。
+
+

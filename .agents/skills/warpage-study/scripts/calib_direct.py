@@ -633,6 +633,8 @@ def run_direct_study(
                                 "status": "DONE",
                                 "verdict": "",
                                 "sim_uz_range_um": sim_uz,
+                                "signed_bow_um": sim_res.get("signed_bow_um", ""),
+                                "fit": sim_res.get("fit"),
                                 "residual_um": res_um if res_um is not None else "",
                                 "resume_key": rkey,
                                 "started_at": _utc_now(),
@@ -670,24 +672,60 @@ def run_direct_study(
 
                 best_verdict = evaluate_round_verdict(round_residuals, tol_um)
                 round_rows = plan_csv_rows[-len(cal_legs):] if cal_legs else []
+                prev_round_by_leg: Dict[str, Dict[str, Any]] = {}
+                for pr in plan_csv_rows[:-len(cal_legs)] if cal_legs else []:
+                    if abs(float(pr.get("temp_c", -9999)) - float(temp)) < 1e-6 and int(pr.get("round", -1)) == int(rnd) - 1:
+                        prev_round_by_leg[str(pr.get("cal_leg"))] = pr
                 for row in round_rows:
                     row["verdict"] = best_verdict
-                # Per-round Markdown summary (L.1) + PROG log line
+                # Per-round Markdown summary (L.1 / P1-7) written to direct_dir AND each solves/<rkey>/round_report.md
+                ts_now = _utc_now()
                 r_md_lines = [
                     f"# Calibration Round Report | T={temp:g}℃ | Round {rnd}",
                     "",
+                    f"- **Timestamp (UTC)**: `{ts_now}`",
                     f"- **Material**: `{mat_name}`",
                     f"- **CTE**: `{cte_ppm:.4f}` ppm/℃ (`{cte_ppm * 1e-6:.6e}` 1/℃)",
                     f"- **Verdict**: `{best_verdict}` (tol=±{tol_um} μm)",
                     "",
-                    "| Leg | Sim (μm) | Residual (sim-meas, μm) |",
-                    "|---|---:|---:|",
+                    "| Leg | Sim UZ (μm) | Signed Bow (μm) | Residual (μm) | ΔCTE (ppm) | ΔSim (μm) | Fit R² / RMS (μm) | Artifacts |",
+                    "|---|---:|---:|---:|---:|---:|---|---|",
                 ]
                 for rr in round_rows:
-                    r_md_lines.append(f"| `{rr['cal_leg']}` | {rr['sim_uz_range_um']} | {rr['residual_um']} |")
+                    leg_k = str(rr["cal_leg"])
+                    prev_r = prev_round_by_leg.get(leg_k)
+                    d_cte = f"{float(rr['cte_ppm']) - float(prev_r['cte_ppm']):+.4f}" if prev_r is not None else "N/A"
+                    d_sim = f"{float(rr['sim_uz_range_um']) - float(prev_r['sim_uz_range_um']):+.4f}" if prev_r is not None else "N/A"
+                    fit_obj = rr.get("fit") if isinstance(rr.get("fit"), dict) else None
+                    fit_str = (
+                        f"R²={float(fit_obj['r2']):.4f} / {float(fit_obj['rms_um']):.3f}"
+                        if (fit_obj and "r2" in fit_obj and "rms_um" in fit_obj)
+                        else "N/A"
+                    )
+                    rdir_rel = os.path.relpath(str(rr["run_dir"]), direct_dir).replace("\\", "/")
+                    links = f"[result.json]({rdir_rel}/result.json) · [3D HTML]({rdir_rel}/warpage_3d.html)"
+                    sbow = rr.get("signed_bow_um", "")
+                    r_md_lines.append(
+                        f"| `{leg_k}` | {rr['sim_uz_range_um']} | {sbow} | {rr['residual_um']} | {d_cte} | {d_sim} | {fit_str} | {links} |"
+                    )
+                r_md_text = "\n".join(r_md_lines) + "\n"
                 r_md_path = os.path.join(direct_dir, f"round_T{temp:g}_r{rnd}_report.md")
                 with open(r_md_path, "w", encoding="utf-8") as rmf:
-                    rmf.write("\n".join(r_md_lines) + "\n")
+                    rmf.write(r_md_text)
+                for rr in round_rows:
+                    try:
+                        os.makedirs(str(rr["run_dir"]), exist_ok=True)
+                        with open(os.path.join(str(rr["run_dir"]), "round_report.md"), "w", encoding="utf-8") as srmf:
+                            srmf.write(r_md_text)
+                    except OSError:
+                        pass
+                prog_line = f"{ts_now} [PROG] round T={temp:g}C r={rnd} cte={cte_ppm:.4f}ppm verdict={best_verdict}"
+                try:
+                    with open(os.path.join(direct_dir, "run_log.txt"), "a", encoding="utf-8") as rlf:
+                        rlf.write(prog_line + "\n")
+                        rlf.flush()
+                except OSError:
+                    pass
                 print(f"[PROG] round T={temp:g}C r={rnd} cte={cte_ppm:.4f}ppm verdict={best_verdict}", flush=True)
                 if best_verdict in ("CONVERGED", "INFEASIBLE_OPPOSITE_SIGN"):
                     break
@@ -1055,6 +1093,8 @@ def build_live_solve_fn(
             "source": "real_solve",
             "uz_range_um": float(res_doc["uz_range_um"]),
             "signed_bow_um": float(res_doc.get("signed_bow_um", 0.0)),
+            "fit": res_doc.get("fit"),
+            "visual_artifacts": res_doc.get("visual_artifacts"),
             "mesh_nodes": int(mesh_fp.get("nodes", 0)),
             "system_name": sys_name,
             "slots_used": list(override_slots),
@@ -1120,10 +1160,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             return client.ed_get_material_snapshot(material_name=mat, system_name=head_sys)
 
         def _live_refresh() -> None:
-            # WB-side Model.Refresh() ONLY across mapped systems (does NOT open Mechanical GUI
-            # for every leg on every round, and NEVER calls Model.RefreshMaterials()).
+            # WB-side Model.Refresh() ONLY across mapped systems:
+            # Prefer dedicated refresh_models action (decoupled from ALLOW_CUSTOM_EXEC=0),
+            # never opens Mechanical GUI per leg, and NEVER calls Model.RefreshMaterials().
             target_names = list(sys_map.values())
-            if hasattr(client, "exec_custom_script") and target_names:
+            if hasattr(client, "refresh_models") and target_names:
+                client.refresh_models(system_names=target_names)
+            elif hasattr(client, "exec_custom_script") and target_names:
                 code_lines = []
                 for sname in target_names:
                     esc = str(sname).replace('"', '\\"')
@@ -1133,6 +1176,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 for sname in target_names:
                     client.sync_and_open_mechanical(system_name=sname)
+
+        direct_dir_live = os.path.join(args.project, "03_runs", "direct")
+        os.makedirs(direct_dir_live, exist_ok=True)
+        if hasattr(client, "hud_status"):
+            try:
+                client.hud_status(text="正在执行多温度直写标定与 DOE...", bg_rgb=[255, 244, 206], run_dir=direct_dir_live)
+            except Exception:
+                pass
 
         def _live_save() -> bool:
             res = client.save_project(overwrite=True)

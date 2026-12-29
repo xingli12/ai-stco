@@ -48,7 +48,10 @@ def material_audit(materials: List[Dict[str, Any]], body_map: Dict[str, str]) ->
     if not body_map:
         errors.append("BODY_MAP_MISSING: no body-to-material mapping provided.")
     for body, mat in (body_map or {}).items():
-        if str(mat).strip().lower() in _FORBIDDEN_FALLBACK_MATERIALS:
+        m_clean = str(mat or "").strip()
+        if not m_clean:
+            errors.append(f"MATERIAL_MISMATCH_EMPTY: body '{body}' has empty material mapping.")
+        elif m_clean.lower() in _FORBIDDEN_FALLBACK_MATERIALS:
             errors.append(f"FALLBACK_MATERIAL_FORBIDDEN: body '{body}' mapped to default '{mat}'.")
     return (len(errors) == 0), errors
 

@@ -95,11 +95,52 @@ def _run_slot(cfg):
                 fs.Location = loc
                 sym_applied.append(fs.Name)
 
-    # 3. Recursive Imported Trace scan across Model / Geometry / Analysis subtrees
+    # 3. Recursive Imported Trace scan + trace modeling parameter consumption (P0-3 / P1-9)
+    trace_cfg = cfg.get("trace") or {}
+    trace_material = str(mats.get("trace_material") or trace_cfg.get("trace_material") or "").strip()
+    trace_discretization = str(trace_cfg.get("trace_discretization") or mats.get("trace_discretization") or "").strip()
+    trace_scope_all_bodies = bool(trace_cfg.get("trace_scope_all_bodies", mats.get("trace_scope_all_bodies", True)))
+    trace_config_applied = {
+        "trace_material": trace_material or None,
+        "trace_discretization": trace_discretization or None,
+        "trace_scope_all_bodies": trace_scope_all_bodies,
+        "applied_objects": [],
+    }
     trace_status = "SKIPPED_NO_TRACE"
     trace_candidates_found = []
 
-    def _walk_tree(node, depth):
+    def _apply_trace_settings(obj):
+        applied = {"name": str(getattr(obj, "Name", "")), "fields": []}
+        if trace_material:
+            for attr in ("Material", "TraceMaterial", "ConductorMaterial"):
+                if hasattr(obj, attr):
+                    try:
+                        setattr(obj, attr, trace_material)
+                        applied["fields"].append(attr + "=" + trace_material)
+                        break
+                    except Exception:
+                        pass
+        if trace_discretization:
+            for attr in ("Discretization", "MappingType", "TraceDiscretization"):
+                if hasattr(obj, attr):
+                    try:
+                        setattr(obj, attr, trace_discretization)
+                        applied["fields"].append(attr + "=" + trace_discretization)
+                        break
+                    except Exception:
+                        pass
+        if trace_scope_all_bodies and hasattr(obj, "Location"):
+            try:
+                all_sel_tr, _cnt_tr = _all_solid_body_selection()
+                obj.Location = all_sel_tr
+                applied["fields"].append("Location=all_bodies")
+            except Exception:
+                pass
+        trace_config_applied["applied_objects"].append(applied)
+
+    tree_dump = []
+
+    def _walk_tree(node, depth, parent_path):
         if depth > 6 or node is None:
             return
         kids = []
@@ -110,8 +151,18 @@ def _run_slot(cfg):
         for ch in kids:
             tname = str(ch.GetType().Name)
             cname = str(getattr(ch, "Name", ""))
-            if ("Imported" in tname) or ("Imported" in cname) or ("ExternalData" in tname) or ("Trace" in tname):
-                trace_candidates_found.append({"name": cname, "type": tname, "has_import_load": hasattr(ch, "ImportLoad")})
+            cur_path = parent_path + "/" + cname
+            if depth <= 3 and len(tree_dump) < 80:
+                tree_dump.append({"path": cur_path, "name": cname, "type": tname, "depth": depth})
+            # #18: avoid false positives on unrelated objects containing "Trace" in name/type
+            is_trace_cand = (
+                ("Imported" in tname)
+                or ("ExternalData" in tname)
+                or (("Imported" in cname or "Trace" in tname) and hasattr(ch, "ImportLoad"))
+            )
+            if is_trace_cand:
+                trace_candidates_found.append({"name": cname, "type": tname, "path": cur_path, "has_import_load": hasattr(ch, "ImportLoad")})
+                _apply_trace_settings(ch)
                 if hasattr(ch, "ImportLoad"):
                     try:
                         ch.ImportLoad()
@@ -120,10 +171,10 @@ def _run_slot(cfg):
                         trace_status_box[0] = "TRACE_IMPORT_ERROR:" + str(ex)
                 elif trace_status_box[0] == "SKIPPED_NO_TRACE":
                     trace_status_box[0] = "FOUND_NO_IMPORTLOAD:" + tname
-            _walk_tree(ch, depth + 1)
+            _walk_tree(ch, depth + 1, cur_path)
 
     trace_status_box = [trace_status]
-    _walk_tree(Model, 0)
+    _walk_tree(Model, 0, "Model")
     trace_status = trace_status_box[0]
 
     # 4. Body material assignment (supports body_map + body_materials + layer_materials for 19-body packages)
@@ -217,6 +268,8 @@ def _run_slot(cfg):
         "symmetry_fallback_reasons": sym_fallback_reasons,
         "trace_status": trace_status,
         "trace_candidates": trace_candidates_found,
+        "trace_config_applied": trace_config_applied,
+        "tree_dump": tree_dump,
         "material_audit_verdict": mat_verdict,
         "material_records": assigned_records,
         "thermal_condition": {

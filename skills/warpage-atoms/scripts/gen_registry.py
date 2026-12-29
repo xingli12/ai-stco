@@ -26,13 +26,25 @@ REGISTRY_DATA: Dict[str, Any] = {
     "atoms": {
         "ed_materials": {
             "slot": "ed_materials",
-            "intent": "Upsert temperature-dependent SIP materials in Workbench Engineering Data (CTE externally in ppm/C).",
+            "intent": "Upsert/manage temperature-dependent SIP materials in Workbench Engineering Data (CTE externally in ppm/C).",
             "requires": [],
             "idempotent": True,
             "verified": True,
+            "bridge_operations": [
+                "list_materials",
+                "ed_upsert_material",
+                "ed_get_material_snapshot",
+                "ed_set_cte_point",
+                "ed_delete_material",
+                "ed_import_xml",
+                "ed_export_xml",
+            ],
             "params": {
                 "tref_c": {"type": "number", "range": [-50.0, 400.0], "default": 175.0, "required": False},
                 "definitions": {"type": "array", "required": True},
+                "import_xml_path": {"type": "string", "required": False, "ascii_only": True},
+                "delete_materials": {"type": "array", "required": False},
+                "export_xml_path": {"type": "string", "required": False, "ascii_only": True},
             },
         },
         "import_trace": {
@@ -97,14 +109,16 @@ REGISTRY_DATA: Dict[str, Any] = {
         },
         "results": {
             "slot": "results",
-            "intent": "Extract single-surface directional Z warpage, signed bow, 3D WebGL HTML, VTU, and 4-view PNGs.",
+            "intent": "Extract single-surface directional Z warpage, signed bow, quadratic surface fit (fit.json), 3D WebGL HTML, VTU, and 4-view PNGs.",
             "requires": ["solve"],
             "idempotent": True,
             "verified": True,
             "params": {
                 "measure_surface": {"type": "enum", "values": ["bottom", "top"], "default": "bottom", "required": False},
                 "dd_scope": {"type": "enum", "values": ["bottom", "top", "all"], "default": "bottom", "required": False},
-                "unit": {"type": "enum", "values": ["um", "mm"], "default": "um", "required": False},
+                "clim_min_um": {"type": "number", "required": False},
+                "clim_max_um": {"type": "number", "required": False},
+                "display_unit": {"type": "enum", "values": ["um", "mm"], "default": "um", "required": False},
             },
         },
     },

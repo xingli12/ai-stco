@@ -41,11 +41,54 @@ def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
             return False
 
 
-def find_free_bridge_port(start_port: int = 18080, max_scan: int = 120, host: str = "127.0.0.1") -> int:
-    """Scan sequentially from start_port and return the first bindable, non-listening TCP port."""
+def _port_lock_dir() -> str:
+    import tempfile
+    d = os.path.join(tempfile.gettempdir(), "ansys_bridge_port_locks")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _try_claim_port_lock(port: int, ttl_sec: float = 120.0) -> bool:
+    """Atomically claim a per-port lockfile (O_CREAT|O_EXCL) to prevent concurrent --port auto races (#20)."""
+    lock_path = os.path.join(_port_lock_dir(), f"port_{int(port)}.lock")
+    if os.path.isfile(lock_path):
+        try:
+            age = time.time() - os.path.getmtime(lock_path)
+            if age > ttl_sec:
+                os.remove(lock_path)
+        except OSError:
+            pass
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(fd, f"{os.getpid()} {time.time():.3f}\n".encode("ascii"))
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+def release_port_lock(port: int) -> None:
+    lock_path = os.path.join(_port_lock_dir(), f"port_{int(port)}.lock")
+    try:
+        if os.path.isfile(lock_path):
+            os.remove(lock_path)
+    except OSError:
+        pass
+
+
+def find_free_bridge_port(
+    start_port: int = 18080,
+    max_scan: int = 120,
+    host: str = "127.0.0.1",
+    claim_lock: bool = True,
+) -> int:
+    """Scan sequentially from start_port and return the first bindable, non-listening, unlocked TCP port."""
     for p in range(int(start_port), int(start_port) + int(max_scan)):
         if is_port_free(p, host=host):
-            return p
+            if not claim_lock or _try_claim_port_lock(p):
+                return p
     raise RuntimeError(f"No free bridge port found in range [{start_port}, {start_port + max_scan - 1}].")
 
 
@@ -271,6 +314,12 @@ def graceful_close_wb(
                 except Exception:
                     pass
 
+    if proc_record and proc_record.get("port"):
+        try:
+            release_port_lock(int(proc_record["port"]))
+        except Exception:
+            pass
+
     return {
         "shutdown_sent": shutdown_sent,
         "exited_gracefully": exited_gracefully,
@@ -283,8 +332,11 @@ def _self_test() -> int:
     import shutil
     import tempfile
 
-    p = find_free_bridge_port(start_port=18120)
-    assert p >= 18120
+    p1 = find_free_bridge_port(start_port=18120, claim_lock=True)
+    p2 = find_free_bridge_port(start_port=18120, claim_lock=True)
+    assert p1 >= 18120 and p2 != p1, f"Concurrent port claim must return distinct ports: {p1} vs {p2}"
+    release_port_lock(p1)
+    release_port_lock(p2)
     # Verify subtree logic with synthetic ppid map
     pmap = {200: 100, 300: 200, 999: 1}
     assert is_pid_in_subtree(300, 100, ppid_map=pmap) is True

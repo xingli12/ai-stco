@@ -648,13 +648,23 @@ def tool_transfer_external_data_to_setup(params):
     src_sys = _get_target_system(params.get("source_system_name"))
     dst_sys = _get_target_system(params.get("target_system_name"))
     src_comp = src_sys.GetComponent(Name="Setup")
-    target_cell_name = str(params.get("target_component", "Setup"))
+    target_cell_name = str(params.get("target_component", "Model"))
     dst_comp = dst_sys.GetComponent(Name=target_cell_name)
+    source_updated = False
     if bool(params.get("refresh_source", True)):
         try:
             src_comp.Refresh()
         except Exception:
             pass
+        try:
+            src_comp.Update(AllDependencies=True)
+            source_updated = True
+        except Exception:
+            try:
+                src_comp.Update()
+                source_updated = True
+            except Exception:
+                pass
     src_comp.TransferData(TargetComponent=dst_comp)
     refreshed_target = False
     if bool(params.get("refresh_target", True)):
@@ -668,6 +678,7 @@ def tool_transfer_external_data_to_setup(params):
         "source_system": unicode(src_sys.Name),
         "target_system": unicode(dst_sys.Name),
         "target_component": unicode(target_cell_name),
+        "source_updated": source_updated,
         "refreshed_target": refreshed_target,
     }
 
@@ -842,6 +853,188 @@ def tool_ed_set_cte_point(params):
         "new_cte_per_c": new_cte,
         "verified_readback": True,
         "secant_cte_table": after_table,
+    }
+
+
+def tool_ed_delete_material(params):
+    """Delete a material from Engineering Data if present."""
+    system = _get_target_system(params.get("system_name"))
+    mat_name = str(params["material_name"])
+    eng_data = system.GetContainer(ComponentName="Engineering Data")
+    mat = _find_ed_material(eng_data, mat_name)
+    if mat is None:
+        return {"system_name": unicode(system.Name), "material_name": unicode(mat_name), "deleted": False, "reason": "NOT_FOUND"}
+    mat.Delete()
+    return {"system_name": unicode(system.Name), "material_name": unicode(mat_name), "deleted": True}
+
+
+def tool_ed_import_xml(params):
+    """Import materials from an Ansys Engineering Data XML file (with 2020 R2 API fallback)."""
+    system = _get_target_system(params.get("system_name"))
+    xml_path = str(params.get("xml_path", "")).strip()
+    if not xml_path or not os.path.isfile(xml_path):
+        raise ValueError("xml_path does not exist: " + xml_path)
+    eng_data = system.GetContainer(ComponentName="Engineering Data")
+    before = [unicode(m.Name) for m in eng_data.GetMaterials()]
+    method_used = None
+    for meth_name, kwargs in (
+        ("Import", {"Source": xml_path, "Format": "AnsysXML"}),
+        ("Import", {"Source": xml_path}),
+        ("ImportMaterial", {"Source": xml_path}),
+    ):
+        fn = getattr(eng_data, meth_name, None)
+        if fn is not None:
+            try:
+                fn(**kwargs)
+                method_used = "eng_data." + meth_name
+                break
+            except Exception:
+                pass
+    if method_used is None:
+        # 2020 R2 Workbench Journal fallback: parse simple exported XML (<Material name="...">) via XmlDocument
+        doc = XmlDocument()
+        doc.Load(xml_path)
+        nodes = doc.SelectNodes("//AIMaterial")
+        if nodes is not None and nodes.Count > 0:
+            for i in range(nodes.Count):
+                nd = nodes.Item(i)
+                mname = unicode(nd.GetAttribute("name"))
+                rho = float(nd.GetAttribute("density_kg_m3") or 1950.0)
+                tref = float(nd.GetAttribute("tref_c") or 175.0)
+                temps, es, nus, ctes = [], [], [], []
+                rows = nd.SelectNodes("Row")
+                for j in range(rows.Count):
+                    rn = rows.Item(j)
+                    temps.append(float(rn.GetAttribute("temp_c")))
+                    es.append(float(rn.GetAttribute("youngs_pa")))
+                    nus.append(float(rn.GetAttribute("poissons_ratio")))
+                    ctes.append(float(rn.GetAttribute("cte_per_c")))
+                if temps:
+                    tool_ed_upsert_material({
+                        "system_name": unicode(system.Name),
+                        "material_name": mname,
+                        "density_kg_m3": rho,
+                        "tref_c": tref,
+                        "temps_c": temps,
+                        "youngs_modulus_pa": es,
+                        "poissons_ratio": nus,
+                        "secant_cte_per_c": ctes,
+                    })
+            method_used = "xml_snapshot_fallback"
+        else:
+            raise RuntimeError("No supported Engineering Data Import API found on 2020 R2 for: " + xml_path)
+    after = [unicode(m.Name) for m in eng_data.GetMaterials()]
+    added = [m for m in after if m not in before]
+    return {
+        "system_name": unicode(system.Name),
+        "xml_path": unicode(xml_path),
+        "imported": True,
+        "method": method_used,
+        "added_materials": added,
+        "total_materials": len(after),
+    }
+
+
+def tool_ed_export_xml(params):
+    """Export Engineering Data materials to XML (uses native API if present, else 2020 R2 snapshot XML)."""
+    system = _get_target_system(params.get("system_name"))
+    xml_path = str(params.get("xml_path", "")).strip()
+    if not xml_path:
+        raise ValueError("xml_path is required for ed_export_xml")
+    parent = os.path.dirname(xml_path)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent)
+    eng_data = system.GetContainer(ComponentName="Engineering Data")
+    method_used = None
+    for meth_name, kwargs in (
+        ("Export", {"FilePath": xml_path, "Format": "AnsysXML"}),
+        ("Export", {"FilePath": xml_path}),
+        ("ExportMaterials", {"FilePath": xml_path}),
+    ):
+        fn = getattr(eng_data, meth_name, None)
+        if fn is not None:
+            try:
+                fn(**kwargs)
+                method_used = "eng_data." + meth_name
+                break
+            except Exception:
+                pass
+    if method_used is None:
+        # 2020 R2 fallback: serialize material snapshots cleanly to XML
+        doc = XmlDocument()
+        root = doc.CreateElement("AIEngineeringDataExport")
+        root.SetAttribute("system_name", unicode(system.Name))
+        doc.AppendChild(root)
+        target_mats = params.get("material_names")
+        names = [unicode(n) for n in target_mats] if target_mats else [unicode(m.Name) for m in eng_data.GetMaterials()]
+        for mname in names:
+            try:
+                snap = _parse_matml_snapshot(eng_data, mname)
+            except Exception:
+                continue
+            mel = doc.CreateElement("AIMaterial")
+            mel.SetAttribute("name", mname)
+            mel.SetAttribute("density_kg_m3", str(snap.get("density_kg_m3") or 1950.0))
+            mel.SetAttribute("tref_c", str(snap.get("tref_c") or 175.0))
+            etab = snap.get("elasticity_table") or []
+            ctab = snap.get("secant_cte_table") or []
+            cte_by_t = {}
+            for r in ctab:
+                if r.get("temp_c") is not None and r.get("cte_per_c") is not None:
+                    cte_by_t[round(float(r["temp_c"]), 4)] = float(r["cte_per_c"])
+            for r in etab:
+                if r.get("temp_c") is None or r.get("youngs_pa") is None:
+                    continue
+                tk = round(float(r["temp_c"]), 4)
+                rel = doc.CreateElement("Row")
+                rel.SetAttribute("temp_c", str(r["temp_c"]))
+                rel.SetAttribute("youngs_pa", str(r["youngs_pa"]))
+                rel.SetAttribute("poissons_ratio", str(r.get("poissons_ratio") if r.get("poissons_ratio") is not None else 0.3))
+                rel.SetAttribute("cte_per_c", str(cte_by_t.get(tk, 0.0)))
+                mel.AppendChild(rel)
+            root.AppendChild(mel)
+        doc.Save(xml_path)
+        method_used = "xml_snapshot_fallback"
+    return {
+        "system_name": unicode(system.Name),
+        "xml_path": unicode(xml_path),
+        "exported": os.path.isfile(xml_path),
+        "method": method_used,
+    }
+
+
+def tool_refresh_models(params):
+    """
+    Dedicated WB-side Model.Refresh() action (decoupled from ALLOW_CUSTOM_EXEC=0).
+    NEVER invokes Mechanical's broken material-refresh API (known 2020 R2 UI freeze).
+    """
+    raw_names = params.get("system_names")
+    if not raw_names:
+        single = params.get("system_name")
+        raw_names = [single] if single else []
+    targets = []
+    if raw_names:
+        for nm in raw_names:
+            s = GetSystem(Name=str(nm))
+            if s is not None:
+                targets.append(s)
+    else:
+        targets = list(GetAllSystems())
+
+    refreshed = []
+    errors = []
+    for s in targets:
+        try:
+            comp = s.GetComponent(Name="Model")
+            if comp is not None:
+                comp.Refresh()
+                refreshed.append(unicode(s.Name))
+        except Exception as ex:
+            errors.append(unicode(s.Name) + ": " + _sanitize_bmp(str(ex)))
+    return {
+        "refreshed": refreshed,
+        "errors": errors,
+        "count": len(refreshed),
     }
 
 
@@ -1361,6 +1554,10 @@ def tool_hud_status(params):
     if text:
         rgb = tuple(int(c) for c in bg) if (isinstance(bg, (list, tuple)) and len(bg) == 3) else (226, 245, 233)
         _set_hud_status(text, rgb)
+        try:
+            tool_log_event({"message": "HUD: " + text, "level": "HUD"})
+        except Exception:
+            pass
     return {"ok": True, "run_dir": _HUD_RUN_DIR, "text": text}
 
 
@@ -1453,6 +1650,10 @@ ACTION_HANDLERS = {
     "ed_upsert_material": tool_ed_upsert_material,
     "ed_get_material_snapshot": tool_ed_get_material_snapshot,
     "ed_set_cte_point": tool_ed_set_cte_point,
+    "ed_delete_material": tool_ed_delete_material,
+    "ed_import_xml": tool_ed_import_xml,
+    "ed_export_xml": tool_ed_export_xml,
+    "refresh_models": tool_refresh_models,
     "import_geometry_file": tool_import_geometry_file,
     "build_parametric_sip_1q": tool_build_parametric_sip_1q,
     "build_demo_beam_in_spaceclaim": tool_build_demo_beam_in_spaceclaim,
@@ -1471,6 +1672,10 @@ _ACTION_ZH_LABELS = {
     "inspect_project": u"AI 正在读取工程结构...",
     "ed_upsert_material": u"AI 正在写入工程材料...",
     "ed_set_cte_point": u"AI 正在调整材料 CTE...",
+    "ed_delete_material": u"AI 正在删除工程材料...",
+    "ed_import_xml": u"AI 正在导入材料库 XML...",
+    "ed_export_xml": u"AI 正在导出材料库 XML...",
+    "refresh_models": u"AI 正在刷新 Workbench Model 组件...",
     "sync_and_open_mechanical": u"AI 正在刷新并打开 Mechanical...",
     "run_mech_slot": u"AI 正在执行 Mechanical 原子槽...",
     "save_project": u"AI 正在保存 Workbench 工程...",
@@ -1531,12 +1736,18 @@ def _on_ui_timer_tick(sender, event_args):
             pass
         return
 
-    # Refresh HUD Continue button visibility when waiting flag or pause_request exists
-    if _HUD_FORM is not None and not _HUD_FORM.IsDisposed and hasattr(_HUD_FORM, "RefreshControls"):
-        try:
-            _HUD_FORM.RefreshControls(_HUD_RUN_DIR, _HUMAN_HOLD)
-        except Exception:
-            pass
+    # Refresh HUD Continue button visibility and incremental run_log tail (~every 600ms)
+    if _HUD_FORM is not None and not _HUD_FORM.IsDisposed:
+        if hasattr(_HUD_FORM, "RefreshControls"):
+            try:
+                _HUD_FORM.RefreshControls(_HUD_RUN_DIR, _HUMAN_HOLD)
+            except Exception:
+                pass
+        if (_UI_TICK_COUNT % 3 == 0) and hasattr(_HUD_FORM, "RefreshLog"):
+            try:
+                _HUD_FORM.RefreshLog(_HUD_RUN_DIR)
+            except Exception:
+                pass
 
     if _HUMAN_HOLD or _has_visible_modal_dialog():
         return
@@ -1676,44 +1887,89 @@ def _tcp_listener_worker():
                     pass
 
 
+_HUD_STEP_PREFIXES = ("PROG", "SOLVE", "STAGE", "BRIDGE", "ckpt", "ws_save", "PAUSE", "IRQ")
+_HUD_NEW_ROUND_MARKERS = ("=== NEW RUN", "=== ROUND", "[STAGE] start", "[PROG] starting")
+
+
+def _extract_step_line_token(line):
+    s = line.strip()
+    if not s:
+        return False
+    # Strip optional leading timestamp like "2026-12-29T12:00:00Z " or "[2026-...]"
+    parts = s.split(" ", 1)
+    head = parts[1].strip() if (len(parts) == 2 and (parts[0].endswith("Z") or ":" in parts[0])) else s
+    cleaned = head.lstrip("[").strip()
+    for p in _HUD_STEP_PREFIXES:
+        if cleaned.startswith(p):
+            return True
+    return False
+
+
 class CopilotHudForm(WinForms.Form):
-    """Lightweight non-modal HUD with Pause AI hold switch and Continue button."""
+    """Lightweight non-modal HUD with StepLabel, 40-line incremental LogBox, Pause AI, and Continue button."""
     def __init__(self):
         WinForms.Form.__init__(self)
         self.Text = u"Ansys 2020 R2 人机共建桥 (AI Co-Pilot Bridge)"
-        self.Width = 420
-        self.Height = 130
+        self.Width = 440
+        self.Height = 290
         self.FormBorderStyle = WinForms.FormBorderStyle.FixedToolWindow
         self.TopMost = True
         self.StartPosition = WinForms.FormStartPosition.Manual
         screen = WinForms.Screen.PrimaryScreen.WorkingArea
-        self.Location = Drawing.Point(max(20, screen.Width - 440), 25)
+        self.Location = Drawing.Point(max(20, screen.Width - 460), 25)
         self.BackColor = Drawing.Color.FromArgb(226, 245, 233)
 
+        self._log_file_path = ""
+        self._log_byte_offset = 0
+        self._log_lines = []
+        self._last_rendered_log = ""
+        self._last_waiting_slot = ""
+
         lbl = WinForms.Label()
-        lbl.Location = Drawing.Point(10, 8)
-        lbl.Size = Drawing.Size(390, 48)
+        lbl.Location = Drawing.Point(10, 6)
+        lbl.Size = Drawing.Size(410, 38)
         lbl.Font = Drawing.Font("Microsoft YaHei UI", 9.0)
         lbl.Text = u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT)
         self.Controls.Add(lbl)
         self.StatusLabel = lbl
 
+        step_lbl = WinForms.Label()
+        step_lbl.Location = Drawing.Point(10, 46)
+        step_lbl.Size = Drawing.Size(410, 20)
+        step_lbl.Font = Drawing.Font("Microsoft YaHei UI", 8.5, Drawing.FontStyle.Bold)
+        step_lbl.BackColor = Drawing.Color.FromArgb(241, 245, 249)
+        step_lbl.Text = u"当前步骤: 等待任务启动..."
+        self.Controls.Add(step_lbl)
+        self.StepLabel = step_lbl
+
         btn_hold = WinForms.Button()
         btn_hold.Text = u"Pause AI (人工独占)"
-        btn_hold.Location = Drawing.Point(10, 62)
-        btn_hold.Size = Drawing.Size(175, 28)
+        btn_hold.Location = Drawing.Point(10, 72)
+        btn_hold.Size = Drawing.Size(195, 26)
         btn_hold.Click += self._on_toggle_hold
         self.Controls.Add(btn_hold)
         self.HoldButton = btn_hold
 
         btn_cont = WinForms.Button()
         btn_cont.Text = u"继续 (Continue)"
-        btn_cont.Location = Drawing.Point(195, 62)
-        btn_cont.Size = Drawing.Size(175, 28)
+        btn_cont.Location = Drawing.Point(215, 72)
+        btn_cont.Size = Drawing.Size(205, 26)
         btn_cont.Enabled = False
         btn_cont.Click += self._on_continue_click
         self.Controls.Add(btn_cont)
         self.ContinueButton = btn_cont
+
+        log_box = WinForms.TextBox()
+        log_box.Location = Drawing.Point(10, 104)
+        log_box.Size = Drawing.Size(410, 145)
+        log_box.Multiline = True
+        log_box.ReadOnly = True
+        log_box.WordWrap = False
+        log_box.ScrollBars = WinForms.ScrollBars.Both
+        log_box.Font = Drawing.Font("Consolas", 8.2)
+        log_box.BackColor = Drawing.Color.FromArgb(248, 250, 252)
+        self.Controls.Add(log_box)
+        self.LogBox = log_box
 
         self.FormClosing += self._on_closing
 
@@ -1726,15 +1982,70 @@ class CopilotHudForm(WinForms.Form):
     def RefreshControls(self, run_dir, held):
         self.HoldButton.Text = u"恢复 AI (解除独占)" if held else u"Pause AI (人工独占)"
         has_pause = False
+        waiting_slot = ""
         if run_dir and os.path.isdir(run_dir):
             if os.path.exists(os.path.join(run_dir, "pause_request")):
                 has_pause = True
+                waiting_slot = "pause_request"
             else:
-                for fn in os.listdir(run_dir):
+                for fn in sorted(os.listdir(run_dir)):
                     if fn.startswith("waiting_") and fn.endswith(".flag"):
                         has_pause = True
+                        waiting_slot = fn[len("waiting_"):-len(".flag")]
                         break
         self.ContinueButton.Enabled = has_pause
+        if has_pause and waiting_slot != self._last_waiting_slot and not held:
+            self._last_waiting_slot = waiting_slot
+            self.StatusLabel.Text = _sanitize_bmp(u"暂停等待确认: {0} | 请在 GUI 检查后点击「继续」".format(waiting_slot))
+            self.BackColor = Drawing.Color.FromArgb(219, 234, 254)
+        elif not has_pause:
+            self._last_waiting_slot = ""
+
+    def RefreshLog(self, run_dir):
+        if not run_dir or not os.path.isdir(run_dir):
+            return
+        log_path = os.path.join(run_dir, "run_log.txt")
+        if not os.path.isfile(log_path):
+            return
+        try:
+            if log_path != self._log_file_path:
+                self._log_file_path = log_path
+                self._log_byte_offset = 0
+                self._log_lines = []
+                self._last_rendered_log = ""
+            file_size = os.path.getsize(log_path)
+            if file_size < self._log_byte_offset:
+                self._log_byte_offset = 0
+                self._log_lines = []
+            if file_size == self._log_byte_offset:
+                return
+            f = open(log_path, "rb")
+            try:
+                f.seek(self._log_byte_offset)
+                raw = f.read()
+                self._log_byte_offset = f.tell()
+            finally:
+                f.close()
+            text = raw.decode("utf-8", "replace")
+            for ln in text.splitlines():
+                clean = _sanitize_bmp(ln.replace("\x00", "").rstrip())
+                if not clean:
+                    continue
+                if any(m in clean for m in _HUD_NEW_ROUND_MARKERS):
+                    self._log_lines = []
+                self._log_lines.append(clean)
+                if _extract_step_line_token(clean):
+                    self.StepLabel.Text = _sanitize_bmp(u"步骤: " + clean[:90])
+            if len(self._log_lines) > 40:
+                self._log_lines = self._log_lines[-40:]
+            rendered = "\r\n".join(self._log_lines)
+            if rendered != self._last_rendered_log:
+                self._last_rendered_log = rendered
+                self.LogBox.Text = rendered
+                self.LogBox.SelectionStart = len(rendered)
+                self.LogBox.ScrollToCaret()
+        except Exception:
+            pass
 
     def _on_closing(self, sender, args):
         if args.CloseReason == WinForms.CloseReason.UserClosing:

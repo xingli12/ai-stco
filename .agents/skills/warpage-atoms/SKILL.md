@@ -16,3 +16,4 @@ description: Use when running a single Ansys 2020 R2 package warpage simulation,
 2. **回读确认**：对用户口述参数（如 `mesh-res=3`、`40um=0.04mm`、`CTE=13.5 ppm/℃`）进行量级换算与回读确认。
 3. **Preflight 拒止**：执行 `python -X utf8 scripts/atom_runner.py --plan plan.json --run-dir <dir> --dry-run`，拦截未知原子、越界参数、乱序插槽、对象句柄及非 ASCII 参数。
 4. **执行与产物**：运行 `warpage_pipeline.py --atoms-plan ... --out-dir ... [--mock]`，自动产出 `result.json`、`warpage_3d.html`（离线 WebGL，含 XYZ 坐标轴、Max/Min 标点、Z 轴爆炸图）、`warpage_3d.vtu` 与 4 视角 Mechanical PNG。
+5. **桥安全开关**：`ANSYS_BRIDGE_ALLOW_CUSTOM_EXEC` 默认 `"1"`（仅绑定 `127.0.0.1`）；高安全环境可设 `ANSYS_BRIDGE_ALLOW_CUSTOM_EXEC=0` 禁用 `exec_custom_script`（`calib_direct` 的 WB 侧 `refresh_models` 走专用 action，不受影响），并配合 `ANSYS_BRIDGE_TOKEN` 启用请求鉴权。

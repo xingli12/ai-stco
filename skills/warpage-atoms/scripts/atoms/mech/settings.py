@@ -26,6 +26,12 @@ def _run_slot(cfg):
     except Exception:
         pass
 
+    large_defl = bool(solver_cfg.get("large_deflection", True))
+    try:
+        Model.Analyses[0].AnalysisSettings.LargeDeflection = large_defl
+    except Exception:
+        pass
+
     save_after = bool(solver_cfg.get("save_after_solution", False))
     if save_after:
         try:
@@ -38,6 +44,7 @@ def _run_slot(cfg):
         "slot": "settings",
         "unit_system": applied_unit,
         "result_unit": str(solver_cfg.get("result_unit", "um")),
+        "large_deflection": large_defl,
         "save_after_solution": save_after,
         "requested_cores": cores,
         "applied_cores": applied_cores,
