@@ -26,10 +26,19 @@ def _run_slot(cfg):
     except Exception:
         pass
 
+    save_after = bool(solver_cfg.get("save_after_solution", False))
+    if save_after:
+        try:
+            Model.Analyses[0].AnalysisSettings.SaveMAPDLDB = True
+        except Exception:
+            pass
+
     return {
         "slot_ok": True,
         "slot": "settings",
         "unit_system": applied_unit,
+        "result_unit": str(solver_cfg.get("result_unit", "um")),
+        "save_after_solution": save_after,
         "requested_cores": cores,
         "applied_cores": applied_cores,
     }

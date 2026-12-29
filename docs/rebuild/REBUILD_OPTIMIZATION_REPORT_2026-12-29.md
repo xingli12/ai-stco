@@ -134,6 +134,18 @@ exited 0 (40s)
 ```
 注：脚本末行断言因 Markdown 加粗格式（`**data_status**：`REAL`` vs `data_status`：`REAL``）误报 `exit 1`，所有仿真/标定/DOE/restore/报告步骤均实际完成；实测同时证实 **Ansys 2020 R2 原生支持 `AddSymmetryRegion`（`sym_fallback=[]`）**。
 
+### 3.8 本地 Ansys 2020 R2 共建桥 Item A 真机冒烟（36s，`exited 0`）
+测试脚本：`smoke_bridge_item_a.py`（顺手修复了 `_HUMAN_HOLD=True` 时远程 `set_human_hold(False)` 无法解锁的死锁隐患，改为在 TCP 线程即时翻转布尔标志）：
+```text
+[1/6] Instant ping OK: {'queue_depth': 0, 'port': 18110, 'bridge': 'Ansys 2020 R2 AI-Human Co-Pilot', 'pong': True, 'tick_count': 3, 'held': False}
+[2/6] ANSYS_BRIDGE_TOKEN auth OK (wrong token rejected with Unauthorized)
+[3/6] Human Exclusive Hold OK (ping while held: held=True, queue_depth=0)
+[4/6] set_human_hold(False) returned: {'held': False}
+[4/6] hud_status non-BMP sanitize OK: text='状态测试  正常运行'
+[5/6] hud_continue_click OK: {'continued': True, 'actions': ['removed:pause_request', 'created:continue_solve.flag']}
+[6/6] Deferred shutdown + cleanup OK: {'shutdown_sent': True, 'exited_gracefully': False, 'force_killed': True, 'terminated_own_pid': 16648}
+```
+
 ## 4. 已知待后续接入项与风险边界
 - `calib_direct.py` 实桥 `solve_fn` **已接入**（`build_live_solve_fn()`，支持 `normalize_direct_cfg()` 兼容 `layer_materials` / `body_materials` / `mesh.element_size_mm` / `solver.cores`，复用 `direct_build` 系统、按 `prep_needed` 切换全槽/mesh 复用槽、失败返回 `status="FAIL"` 不回退 mock，且每次 `ed_set_cte_fn()` 后自动触发 WB 侧 `Model.Refresh()`）。
 - `--anf` 已实现递归子树扫描（`Model`/`Geometry`/`Analysis`）与 `TRACE_NOT_IMPORTED` fail-closed 拦截，`tool_transfer_external_data_to_setup` 已支持自动刷新源/目标组件；但**本机无真实 `.anf` 文件，尚未做真实 `.anf` 真机导入验证**（不伪造）。

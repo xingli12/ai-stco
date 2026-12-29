@@ -9,6 +9,7 @@ Can run on the same Windows workstation OR remotely from macOS / Linux / Cloud A
 from __future__ import annotations
 
 import json
+import os
 import socket
 import uuid
 from typing import Any, Dict, List, Optional
@@ -28,10 +29,11 @@ class Ansys2020BridgeClient:
     Every public method corresponds 1-to-1 to an LLM Function-Calling / MCP atomic tool.
     """
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 18080, timeout: float = 600.0) -> None:
+    def __init__(self, host: str = "127.0.0.1", port: int = 18080, timeout: float = 600.0, token: Optional[str] = None) -> None:
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.token = token if token is not None else os.environ.get("ANSYS_BRIDGE_TOKEN", "").strip()
 
     def call_action(
         self,
@@ -47,6 +49,8 @@ class Ansys2020BridgeClient:
             "params": params or {},
             "timeout_ms": int(eff_timeout * 1000),
         }
+        if self.token:
+            payload["token"] = self.token
         raw_req = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
 
         with socket.create_connection((self.host, self.port), timeout=eff_timeout) as sock:
@@ -372,6 +376,26 @@ class Ansys2020BridgeClient:
         if wbpj_path:
             params["wbpj_path"] = wbpj_path
         return self.call_action("shutdown", params)
+
+    def hud_status(self, text: str = "", bg_rgb: Optional[List[int]] = None, run_dir: Optional[str] = None) -> Dict[str, Any]:
+        """Update Bridge HUD status text/color and register active run_dir."""
+        params: Dict[str, Any] = {"text": text}
+        if bg_rgb is not None:
+            params["bg_rgb"] = list(bg_rgb)
+        if run_dir is not None:
+            params["run_dir"] = run_dir
+        return self.call_action("hud_status", params)
+
+    def hud_continue_click(self, run_dir: Optional[str] = None) -> Dict[str, Any]:
+        """Trigger the exact same Continue handler as clicking the Bridge HUD button."""
+        params: Dict[str, Any] = {}
+        if run_dir is not None:
+            params["run_dir"] = run_dir
+        return self.call_action("hud_continue_click", params)
+
+    def set_human_hold(self, held: bool = True) -> Dict[str, Any]:
+        """Toggle Human Exclusive Hold (Pause AI queue dispatch while keeping ping responsive)."""
+        return self.call_action("set_human_hold", {"held": bool(held)})
 
 
 def get_llm_tool_schemas() -> List[Dict[str, Any]]:

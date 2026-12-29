@@ -89,12 +89,17 @@ def json_dumps(data_obj):
 # ==============================================================================
 BRIDGE_HOST = os.environ.get("ANSYS_BRIDGE_HOST", "0.0.0.0")
 BRIDGE_PORT = int(os.environ.get("ANSYS_BRIDGE_PORT", "18080"))
+BRIDGE_TOKEN = os.environ.get("ANSYS_BRIDGE_TOKEN", "").strip()
 IPC_TEMP_DIR = Path.Combine(Path.GetTempPath(), "ansys_2020r2_ai_bridge")
 if not os.path.exists(IPC_TEMP_DIR):
     os.makedirs(IPC_TEMP_DIR)
 
 _REQUEST_QUEUE = ConcurrentQueue[object]()
 _SERVER_RUNNING = True
+_SHUTDOWN_PENDING = False
+_HUMAN_HOLD = False
+_UI_TICK_COUNT = 0
+_HUD_RUN_DIR = ""
 _TCP_LISTENER = None
 _UI_TIMER = None
 _HUD_FORM = None
@@ -102,11 +107,34 @@ _WB_GLOBALS = globals()
 _LAST_SAVED_WBPJ = None
 
 
+def _sanitize_bmp(text):
+    """Strip non-BMP codepoints (emoji surrogate pairs) and NUL/control chars unsafe for IronPython WinForms."""
+    if text is None:
+        return u""
+    s = unicode(text)
+    out = []
+    for ch in s:
+        cp = ord(ch)
+        if cp == 0 or (cp < 32 and ch not in (u"\n", u"\r", u"\t")):
+            continue
+        if cp > 0xFFFF or (0xD800 <= cp <= 0xDFFF):
+            continue
+        out.append(ch)
+    return u"".join(out)
+
+
 class BridgeRequestItem(object):
     def __init__(self, payload):
         self.payload = payload
         self.done_event = ManualResetEvent(False)
         self.response = None
+        self.cancelled = False
+
+    def try_mark_cancelled(self):
+        if self.done_event.WaitOne(0):
+            return False
+        self.cancelled = True
+        return True
 
 
 # ==============================================================================
@@ -1278,11 +1306,11 @@ def tool_get_status(params):
 
 
 def tool_log_event(params):
-    msg = str(params.get("message", ""))
-    level = str(params.get("level", "INFO")).upper()
+    msg = _sanitize_bmp(params.get("message", ""))
+    level = _sanitize_bmp(params.get("level", "INFO")).upper()
     log_path = params.get("log_path")
     ts = System.DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-    line = "{0} | {1} | {2}".format(ts, level, msg)
+    line = u"{0} | {1} | {2}".format(ts, level, msg)
     _BRIDGE_LOG_EVENTS.append(line)
     if len(_BRIDGE_LOG_EVENTS) > 200:
         del _BRIDGE_LOG_EVENTS[:-200]
@@ -1292,10 +1320,59 @@ def tool_log_event(params):
             if parent and not os.path.isdir(parent):
                 os.makedirs(parent)
             with open(str(log_path), "a") as lf:
-                lf.write(line + "\n")
+                lf.write(line.encode("utf-8") + "\n")
         except Exception:
             pass
     return {"logged": True, "line": line}
+
+
+def _perform_hud_continue(run_dir=None):
+    """Shared handler for HUD Continue button and hud_continue_click action."""
+    target_dir = str(run_dir or _HUD_RUN_DIR or "").strip()
+    actions = []
+    if target_dir and os.path.isdir(target_dir):
+        pr = os.path.join(target_dir, "pause_request")
+        if os.path.exists(pr):
+            try:
+                os.remove(pr)
+                actions.append("removed:pause_request")
+            except Exception:
+                pass
+        for fn in sorted(os.listdir(target_dir)):
+            if fn.startswith("waiting_") and fn.endswith(".flag"):
+                slot = fn[len("waiting_"):-len(".flag")]
+                cf = os.path.join(target_dir, "continue_" + slot + ".flag")
+                with open(cf, "w") as f:
+                    f.write("CONTINUE\n")
+                actions.append("created:" + os.path.basename(cf))
+    return {"run_dir": target_dir, "actions": actions, "continued": len(actions) > 0}
+
+
+def tool_hud_status(params):
+    global _HUD_RUN_DIR
+    text = _sanitize_bmp(params.get("text", ""))
+    bg = params.get("bg_rgb")
+    run_dir = params.get("run_dir")
+    if run_dir is not None:
+        _HUD_RUN_DIR = str(run_dir).strip()
+    if text:
+        rgb = tuple(int(c) for c in bg) if (isinstance(bg, (list, tuple)) and len(bg) == 3) else (226, 245, 233)
+        _set_hud_status(text, rgb)
+    return {"ok": True, "run_dir": _HUD_RUN_DIR, "text": text}
+
+
+def tool_hud_continue_click(params):
+    return _perform_hud_continue(params.get("run_dir"))
+
+
+def tool_set_human_hold(params):
+    global _HUMAN_HOLD
+    _HUMAN_HOLD = bool(params.get("held", True))
+    if _HUMAN_HOLD:
+        _set_hud_status(u"人工独占中 (Pause AI) | 队列已挂起", (254, 243, 199))
+    else:
+        _set_hud_status(u"空闲 (人机共建就绪) | 监听端口: {0}".format(BRIDGE_PORT), (226, 245, 233))
+    return {"held": _HUMAN_HOLD}
 
 
 def tool_close_spaceclaim(params):
@@ -1339,22 +1416,13 @@ def tool_close_project(params):
 
 
 def tool_shutdown(params):
-    global _SERVER_RUNNING
+    global _SHUTDOWN_PENDING
     save_first = bool(params.get("save_before_close", False))
     wbpj_path = params.get("wbpj_path")
     if save_first:
         tool_close_project({"save_before_close": True, "wbpj_path": wbpj_path})
-    _SERVER_RUNNING = False
-    try:
-        if _TCP_LISTENER is not None:
-            _TCP_LISTENER.Stop()
-    except Exception:
-        pass
-    try:
-        if _HUD_FORM is not None and not _HUD_FORM.IsDisposed:
-            _HUD_FORM.Close()
-    except Exception:
-        pass
+    # Defer stopping listener/HUD until after TCP response is flushed back to client
+    _SHUTDOWN_PENDING = True
     return {"shutdown_initiated": True, "saved_before_close": save_first}
 
 
@@ -1362,6 +1430,9 @@ ACTION_HANDLERS = {
     "ping": tool_ping,
     "get_status": tool_get_status,
     "log_event": tool_log_event,
+    "hud_status": tool_hud_status,
+    "hud_continue_click": tool_hud_continue_click,
+    "set_human_hold": tool_set_human_hold,
     "inspect_project": tool_inspect_project,
     "open_project": tool_open_project,
     "open_wbpj": tool_open_project,
@@ -1393,25 +1464,94 @@ ACTION_HANDLERS = {
 # ==============================================================================
 # 5. UI Thread Dispatcher & Floating Status HUD
 # ==============================================================================
+_ACTION_ZH_LABELS = {
+    "inspect_project": u"AI 正在读取工程结构...",
+    "ed_upsert_material": u"AI 正在写入工程材料...",
+    "ed_set_cte_point": u"AI 正在调整材料 CTE...",
+    "sync_and_open_mechanical": u"AI 正在刷新并打开 Mechanical...",
+    "run_mech_slot": u"AI 正在执行 Mechanical 原子槽...",
+    "save_project": u"AI 正在保存 Workbench 工程...",
+    "build_parametric_sip_1q": u"AI 正在构建参数化 1/4 SIP 几何...",
+}
+
+
+def _describe_action_zh(action, params):
+    if action == "exec_custom_script":
+        tgt = str((params or {}).get("target", "")).lower()
+        if tgt == "mechanical":
+            return u"AI 正在配置 Mechanical..."
+        if tgt == "spaceclaim":
+            return u"AI 正在驱动 SpaceClaim..."
+        return u"AI 正在执行 Workbench 脚本..."
+    return _ACTION_ZH_LABELS.get(action, u"AI 执行中: {0} ...".format(action))
+
+
+def _has_visible_modal_dialog():
+    try:
+        for frm in WinForms.Application.OpenForms:
+            if frm is not None and frm is not _HUD_FORM and getattr(frm, "Visible", False) and getattr(frm, "Modal", False):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _set_hud_status(text, bg_rgb):
     global _HUD_FORM
     if _HUD_FORM is not None and not _HUD_FORM.IsDisposed:
-        _HUD_FORM.StatusLabel.Text = text
+        _HUD_FORM.StatusLabel.Text = _sanitize_bmp(text)
         _HUD_FORM.BackColor = Drawing.Color.FromArgb(*bg_rgb)
         _HUD_FORM.Refresh()
 
 
 def _on_ui_timer_tick(sender, event_args):
     """Runs strictly on Workbench's main WinForms UI thread every 200ms."""
+    global _UI_TICK_COUNT, _LAST_ACTION, _SERVER_RUNNING, _SHUTDOWN_PENDING, _HUMAN_HOLD
+    _UI_TICK_COUNT += 1
+
+    if _SHUTDOWN_PENDING and _REQUEST_QUEUE.Count == 0:
+        _SERVER_RUNNING = False
+        try:
+            if _TCP_LISTENER is not None:
+                _TCP_LISTENER.Stop()
+        except Exception:
+            pass
+        try:
+            if _UI_TIMER is not None:
+                _UI_TIMER.Stop()
+        except Exception:
+            pass
+        try:
+            if _HUD_FORM is not None and not _HUD_FORM.IsDisposed:
+                _HUD_FORM.Close()
+        except Exception:
+            pass
+        return
+
+    # Refresh HUD Continue button visibility when waiting flag or pause_request exists
+    if _HUD_FORM is not None and not _HUD_FORM.IsDisposed and hasattr(_HUD_FORM, "RefreshControls"):
+        try:
+            _HUD_FORM.RefreshControls(_HUD_RUN_DIR, _HUMAN_HOLD)
+        except Exception:
+            pass
+
+    if _HUMAN_HOLD or _has_visible_modal_dialog():
+        return
+
     deq_ok, item = _REQUEST_QUEUE.TryDequeue()
     if not deq_ok or item is None:
+        return
+
+    if getattr(item, "cancelled", False):
+        item.done_event.Set()
         return
 
     action = item.payload.get("action", "")
     params = item.payload.get("params") or {}
     req_id = item.payload.get("id", "1")
+    _LAST_ACTION = str(action)
 
-    _set_hud_status(u"AI 执行中: {0} ... (请勿点击模型树)".format(action), (255, 244, 206))
+    _set_hud_status(_describe_action_zh(action, params), (255, 244, 206))
     try:
         handler = ACTION_HANDLERS.get(action)
         if handler is None:
@@ -1428,14 +1568,15 @@ def _on_ui_timer_tick(sender, event_args):
             "id": req_id,
             "ok": False,
             "action": action,
-            "error": unicode(str(ex)),
-            "traceback": unicode(traceback.format_exc()),
+            "error": _sanitize_bmp(str(ex)),
+            "traceback": _sanitize_bmp(traceback.format_exc()),
         }
     finally:
-        _set_hud_status(
-            u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT),
-            (226, 245, 233),
-        )
+        if not _HUMAN_HOLD:
+            _set_hud_status(
+                u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT),
+                (226, 245, 233),
+            )
         item.done_event.Set()
 
 
@@ -1443,7 +1584,7 @@ def _on_ui_timer_tick(sender, event_args):
 # 6. Background TCP Socket Listener Thread (Does NOT touch Ansys APIs)
 # ==============================================================================
 def _tcp_listener_worker():
-    global _TCP_LISTENER, _SERVER_RUNNING
+    global _TCP_LISTENER, _SERVER_RUNNING, _HUMAN_HOLD
     ip_addr = IPAddress.Any if BRIDGE_HOST == "0.0.0.0" else IPAddress.Parse(BRIDGE_HOST)
     _TCP_LISTENER = TcpListener(ip_addr, BRIDGE_PORT)
     _TCP_LISTENER.Start()
@@ -1472,12 +1613,47 @@ def _tcp_listener_worker():
                     writer.WriteLine(err_resp)
                     continue
 
+                # Optional token authentication via ANSYS_BRIDGE_TOKEN
+                if BRIDGE_TOKEN and str(payload.get("token", "")) != BRIDGE_TOKEN:
+                    writer.WriteLine(json_dumps({"id": payload.get("id"), "ok": False, "error": "Unauthorized"}))
+                    continue
+
+                # Instant ping bypasses UI queue so health checks succeed even during Pause AI or heavy solves
+                # Instant control actions that bypass UI queue & _HUMAN_HOLD (no Ansys APIs touched)
+                if payload.get("action") == "set_human_hold":
+                    _HUMAN_HOLD = bool((payload.get("params") or {}).get("held", True))
+                    writer.WriteLine(json_dumps({
+                        "id": payload.get("id", "1"),
+                        "ok": True,
+                        "action": "set_human_hold",
+                        "data": {"held": _HUMAN_HOLD},
+                    }))
+                    continue
+
+                if payload.get("action") == "ping":
+                    ping_resp = {
+                        "id": payload.get("id", "1"),
+                        "ok": True,
+                        "action": "ping",
+                        "data": {
+                            "pong": True,
+                            "bridge": "Ansys 2020 R2 AI-Human Co-Pilot",
+                            "port": BRIDGE_PORT,
+                            "tick_count": _UI_TICK_COUNT,
+                            "queue_depth": _REQUEST_QUEUE.Count,
+                            "held": _HUMAN_HOLD,
+                        },
+                    }
+                    writer.WriteLine(json_dumps(ping_resp))
+                    continue
+
                 req_item = BridgeRequestItem(payload)
                 _REQUEST_QUEUE.Enqueue(req_item)
 
                 timeout_ms = int(payload.get("timeout_ms", 1200000))
                 completed = req_item.done_event.WaitOne(timeout_ms)
                 if not completed:
+                    req_item.try_mark_cancelled()
                     resp = {
                         "id": payload.get("id"),
                         "ok": False,
@@ -1498,28 +1674,64 @@ def _tcp_listener_worker():
 
 
 class CopilotHudForm(WinForms.Form):
-    """Lightweight non-modal HUD indicating Human vs AI turn state."""
+    """Lightweight non-modal HUD with Pause AI hold switch and Continue button."""
     def __init__(self):
         WinForms.Form.__init__(self)
         self.Text = u"Ansys 2020 R2 人机共建桥 (AI Co-Pilot Bridge)"
-        self.Width = 390
-        self.Height = 92
+        self.Width = 420
+        self.Height = 130
         self.FormBorderStyle = WinForms.FormBorderStyle.FixedToolWindow
         self.TopMost = True
         self.StartPosition = WinForms.FormStartPosition.Manual
         screen = WinForms.Screen.PrimaryScreen.WorkingArea
-        self.Location = Drawing.Point(max(20, screen.Width - 410), 25)
+        self.Location = Drawing.Point(max(20, screen.Width - 440), 25)
         self.BackColor = Drawing.Color.FromArgb(226, 245, 233)
 
         lbl = WinForms.Label()
-        lbl.Dock = WinForms.DockStyle.Fill
-        lbl.Padding = WinForms.Padding(10, 8, 10, 8)
+        lbl.Location = Drawing.Point(10, 8)
+        lbl.Size = Drawing.Size(390, 48)
         lbl.Font = Drawing.Font("Microsoft YaHei UI", 9.0)
         lbl.Text = u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT)
         self.Controls.Add(lbl)
         self.StatusLabel = lbl
 
+        btn_hold = WinForms.Button()
+        btn_hold.Text = u"Pause AI (人工独占)"
+        btn_hold.Location = Drawing.Point(10, 62)
+        btn_hold.Size = Drawing.Size(175, 28)
+        btn_hold.Click += self._on_toggle_hold
+        self.Controls.Add(btn_hold)
+        self.HoldButton = btn_hold
+
+        btn_cont = WinForms.Button()
+        btn_cont.Text = u"继续 (Continue)"
+        btn_cont.Location = Drawing.Point(195, 62)
+        btn_cont.Size = Drawing.Size(175, 28)
+        btn_cont.Enabled = False
+        btn_cont.Click += self._on_continue_click
+        self.Controls.Add(btn_cont)
+        self.ContinueButton = btn_cont
+
         self.FormClosing += self._on_closing
+
+    def _on_toggle_hold(self, sender, args):
+        tool_set_human_hold({"held": not _HUMAN_HOLD})
+
+    def _on_continue_click(self, sender, args):
+        _perform_hud_continue(_HUD_RUN_DIR)
+
+    def RefreshControls(self, run_dir, held):
+        self.HoldButton.Text = u"恢复 AI (解除独占)" if held else u"Pause AI (人工独占)"
+        has_pause = False
+        if run_dir and os.path.isdir(run_dir):
+            if os.path.exists(os.path.join(run_dir, "pause_request")):
+                has_pause = True
+            else:
+                for fn in os.listdir(run_dir):
+                    if fn.startswith("waiting_") and fn.endswith(".flag"):
+                        has_pause = True
+                        break
+        self.ContinueButton.Enabled = has_pause
 
     def _on_closing(self, sender, args):
         if args.CloseReason == WinForms.CloseReason.UserClosing:

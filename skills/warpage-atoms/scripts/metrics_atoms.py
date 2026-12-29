@@ -146,6 +146,75 @@ def best_fit_plane_rms_um(nodes: Sequence[Sequence[float]]) -> Tuple[float, floa
     return max(residuals) - min(residuals), rms
 
 
+def fit_warpage_surface(nodes: Sequence[Sequence[float]]) -> Dict[str, Any]:
+    """
+    Pure-stdlib bivariate quadratic least-squares fit on surface point cloud [(x, y, z, uz_um)]:
+        uz(x, y) = A*x^2 + B*y^2 + C*x*y + D*x + E*y + F
+    Solves the 6x6 normal equations with partial-pivoting Gaussian elimination.
+    Returns coeffs {A..F}, r2, rms_um, and curvature_sign ('smile'/'cry'/'saddle'/'flat').
+    """
+    pts = [(float(p[0]), float(p[1]), float(p[3])) for p in (nodes or [])]
+    n = len(pts)
+    if n < 6:
+        raise ValueError(f"fit_warpage_surface requires at least 6 points, got {n}.")
+
+    ata = [[0.0] * 6 for _ in range(6)]
+    atb = [0.0] * 6
+    for x, y, u in pts:
+        row = (x * x, y * y, x * y, x, y, 1.0)
+        for i in range(6):
+            ri = row[i]
+            atb[i] += ri * u
+            for j in range(6):
+                ata[i][j] += ri * row[j]
+
+    # Gaussian elimination with partial pivoting
+    aug = [ata[i][:] + [atb[i]] for i in range(6)]
+    for col in range(6):
+        piv = max(range(col, 6), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv][col]) < 1e-18:
+            raise ValueError("Singular normal matrix in fit_warpage_surface (degenerate point geometry).")
+        if piv != col:
+            aug[col], aug[piv] = aug[piv], aug[col]
+        div = aug[col][col]
+        for j in range(col, 7):
+            aug[col][j] /= div
+        for r in range(6):
+            if r != col and aug[r][col] != 0.0:
+                factor = aug[r][col]
+                for j in range(col, 7):
+                    aug[r][j] -= factor * aug[col][j]
+
+    a, b, c, d, e, f0 = [aug[i][6] for i in range(6)]
+    u_mean = sum(u for _, _, u in pts) / float(n)
+    ss_res = 0.0
+    ss_tot = 0.0
+    for x, y, u in pts:
+        pred = a * x * x + b * y * y + c * x * y + d * x + e * y + f0
+        err = u - pred
+        ss_res += err * err
+        ss_tot += (u - u_mean) ** 2
+
+    rms_um = math.sqrt(ss_res / float(n))
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-18 else 1.0
+    if abs(a) < 1e-9 and abs(b) < 1e-9:
+        curv_sign = "flat"
+    elif a > 0.0 and b > 0.0:
+        curv_sign = "smile"
+    elif a < 0.0 and b < 0.0:
+        curv_sign = "cry"
+    else:
+        curv_sign = "saddle"
+
+    return {
+        "n_points": n,
+        "coeffs": {"A": a, "B": b, "C": c, "D": d, "E": e, "F": f0},
+        "r2": round(r2, 6),
+        "rms_um": round(rms_um, 6),
+        "curvature_sign": curv_sign,
+    }
+
+
 def select_largest_coplanar_face(
     faces: Sequence[Dict[str, Any]],
     measure_surface: str = "bottom",

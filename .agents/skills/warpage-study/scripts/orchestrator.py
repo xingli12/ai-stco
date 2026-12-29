@@ -209,6 +209,12 @@ def plan_phases(project_dir: str, phases: str = "123") -> Dict[str, Any]:
         mats = profile.get("materials") or []
         if not mats:
             errors.append("MATERIAL_MISSING: no material definitions in profile.json (refusing default Steel fallback).")
+        bmap = profile.get("body_map") or profile.get("body_materials") or profile.get("layer_materials") or {}
+        if not bmap:
+            warnings.append("BODY_MAP_MISSING: no body_map/body_materials/layer_materials in profile.json.")
+        for inp in (profile.get("input_files") or []):
+            if inp and not os.path.isfile(str(inp)):
+                errors.append(f"INPUT_FILE_MISSING: {inp}")
     if "2" in phases:
         cal_refs = [c for c in cases if str(c.get("role", "")) == "cal_ref"]
         if len(cal_refs) < 2:

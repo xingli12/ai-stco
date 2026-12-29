@@ -25,6 +25,7 @@ SKILL_DIR = os.path.abspath(os.path.join(SCRIPTS_DIR, ".."))
 # Single source of truth for module self-tests (relative path under scripts/ -> CLI args)
 SELF_TESTS: List[Tuple[str, List[str]]] = [
     ("metrics_atoms.py", ["--self-test"]),
+    ("fit_surface.py", ["--self-test"]),
     ("slot_bundler.py", ["--self-test"]),
     ("viewer_3d.py", ["--self-test"]),
     ("cases_build.py", ["--self-test"]),

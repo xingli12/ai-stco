@@ -32,6 +32,28 @@ def _run_slot(cfg):
             Model.Mesh.ElementOrder = ElementOrder.Quadratic
     except Exception:
         pass
+    if mesh_cfg.get("resolution") is not None:
+        try:
+            Model.Mesh.Resolution = int(mesh_cfg["resolution"])
+        except Exception:
+            pass
+    if mesh_cfg.get("transition"):
+        try:
+            t_val = str(mesh_cfg["transition"]).strip().lower()
+            Model.Mesh.TransitionOption = TransitionOption.Fast if t_val == "fast" else TransitionOption.Slow
+        except Exception:
+            pass
+    if mesh_cfg.get("span_angle_center"):
+        try:
+            sa = str(mesh_cfg["span_angle_center"]).strip().lower()
+            if sa == "coarse":
+                Model.Mesh.SpanAngleCenter = SpanAngleCenter.Coarse
+            elif sa == "fine":
+                Model.Mesh.SpanAngleCenter = SpanAngleCenter.Fine
+            else:
+                Model.Mesh.SpanAngleCenter = SpanAngleCenter.Medium
+        except Exception:
+            pass
 
     Model.Mesh.GenerateMesh()
     nodes = int(Model.Mesh.Nodes)

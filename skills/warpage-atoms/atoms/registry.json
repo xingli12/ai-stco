@@ -124,12 +124,31 @@
           ],
           "default": 4,
           "required": false
+        },
+        "transition": {
+          "type": "enum",
+          "values": [
+            "Fast",
+            "Slow"
+          ],
+          "default": "Fast",
+          "required": false
+        },
+        "span_angle_center": {
+          "type": "enum",
+          "values": [
+            "Coarse",
+            "Medium",
+            "Fine"
+          ],
+          "default": "Medium",
+          "required": false
         }
       }
     },
     "settings": {
       "slot": "settings",
-      "intent": "Configure thermal load temperature, symmetry/Z-pin BCs, Large Deflection, and solver cores.",
+      "intent": "Configure thermal load temperature, symmetry/Z-pin BCs, Large Deflection, result unit, save-after-solution, and solver cores.",
       "requires": [
         "mesh"
       ],
@@ -163,6 +182,20 @@
           "default": 4,
           "required": false
         },
+        "result_unit": {
+          "type": "enum",
+          "values": [
+            "um",
+            "mm"
+          ],
+          "default": "um",
+          "required": false
+        },
+        "save_after_solution": {
+          "type": "boolean",
+          "default": false,
+          "required": false
+        },
         "large_deflection": {
           "type": "boolean",
           "default": true,
@@ -177,7 +210,7 @@
     },
     "solve": {
       "slot": "solve",
-      "intent": "Run Static Structural thermo-mechanical solve with HPC core fallback and license detection.",
+      "intent": "Run Static Structural thermo-mechanical solve with HPC core fallback, optional equivalent stress, and license detection.",
       "requires": [
         "settings"
       ],
@@ -200,6 +233,11 @@
             "on"
           ],
           "default": "off",
+          "required": false
+        },
+        "add_equivalent_stress": {
+          "type": "boolean",
+          "default": false,
           "required": false
         }
       }

@@ -433,15 +433,49 @@ def execute_warpage_plan(
     pause_wait_fn: Optional[Any] = None,
     manage_wb: bool = False,
     bridge_wbjn: Optional[str] = None,
+    resume: bool = False,
 ) -> int:
     out_dir_abs = os.path.abspath(out_dir)
     result_json_path = os.path.join(out_dir_abs, "result.json")
+    checkpoint_path = os.path.join(out_dir_abs, "checkpoint_manifest.json")
+
     if os.path.exists(result_json_path):
-        print(
-            f"[FAIL] Immutable output directory violation: {result_json_path} already exists.",
-            file=sys.stderr,
+        # Completed PASS directories stay strictly immutable even with --resume!
+        try:
+            with open(result_json_path, "r", encoding="utf-8") as ef:
+                prev_res = json.load(ef)
+            if not resume or str(prev_res.get("status")) == "PASS":
+                print(
+                    f"[FAIL] Immutable output directory violation: {result_json_path} already exists.",
+                    file=sys.stderr,
+                )
+                return EXIT_CONTRACT_ERROR
+        except Exception:
+            if not resume:
+                print(
+                    f"[FAIL] Immutable output directory violation: {result_json_path} already exists.",
+                    file=sys.stderr,
+                )
+                return EXIT_CONTRACT_ERROR
+
+    completed_slots: Dict[str, str] = {}
+    if resume and os.path.isfile(checkpoint_path):
+        try:
+            with open(checkpoint_path, "r", encoding="utf-8") as cf:
+                ckpt = json.load(cf)
+            completed_slots = dict(ckpt.get("completed_slots") or {})
+        except Exception:
+            completed_slots = {}
+
+    def _record_checkpoint(slot_key: str, receipt_file: str) -> None:
+        completed_slots[slot_key] = receipt_file
+        _write_json(
+            checkpoint_path,
+            {
+                "updated_at_utc": _utc_now_iso(),
+                "completed_slots": completed_slots,
+            },
         )
-        return EXIT_CONTRACT_ERROR
 
     plan, errors, unit_warnings = validate_and_normalize_plan(raw_plan, override_slots=override_slots)
     if allow_safe_core_fallback is not None:
@@ -465,7 +499,8 @@ def execute_warpage_plan(
     interact_cfg: Dict[str, str] = dict(plan.get("interact") or {})
     buddy_pause_slots = {"ed_materials", "solve", "results"} if lifecycle_mode == "buddy" else set()
     geom_cfg_pre = plan.get("geometry") or {}
-    mandatory_geom_pause = bool(geom_cfg_pre.get("pause_geometry", False) or lifecycle_mode == "buddy")
+    manual_geometry = bool(geom_cfg_pre.get("manual_geometry", False))
+    mandatory_geom_pause = bool(geom_cfg_pre.get("pause_geometry", False) or manual_geometry or lifecycle_mode == "buddy")
 
     def _maybe_pause(slot_label: str, mandatory: bool = False) -> None:
         want_pause = mandatory or (not auto) or (slot_label in buddy_pause_slots) or (interact_cfg.get(slot_label) == "pause")
@@ -509,12 +544,16 @@ def execute_warpage_plan(
         if mandatory_geom_pause:
             _maybe_pause("geometry", mandatory=True)
         for s in slots:
+            rec_path = os.path.join(receipts_dir, f"{s}.json")
+            if resume and s in completed_slots and os.path.isfile(rec_path):
+                continue
             rec: Dict[str, Any] = {"slot_ok": True, "slot": s, "mock": True}
             if s == "import_trace" and geom_cfg_pre.get("anf_path"):
                 rec["anf_staged"] = str(geom_cfg_pre["anf_path"])
             if s == "import_trace" and geom_cfg_pre.get("scdoc_path"):
                 rec["scdoc_source"] = str(geom_cfg_pre["scdoc_path"])
-            _write_json(os.path.join(receipts_dir, f"{s}.json"), rec)
+            _write_json(rec_path, rec)
+            _record_checkpoint(s, rec_path)
             _maybe_pause(s)
         _write_json(
             surface_nodes_path,
@@ -647,6 +686,9 @@ def execute_warpage_plan(
     current_slot = "bootstrap"
     slot_receipts: Dict[str, Any] = {}
     try:
+        reuse_wbpj = str((plan.get("lifecycle") or {}).get("reuse_wbpj") or "").strip()
+        if reuse_wbpj and hasattr(bridge, "open_project"):
+            bridge.open_project(reuse_wbpj)
         proj_info = bridge.inspect_project()
         existing_sys = {s["name"] for s in (proj_info.get("systems") or [])}
         geom_cfg = plan.get("geometry") or {}
@@ -670,7 +712,10 @@ def execute_warpage_plan(
                 bridge.transfer_external_data_to_setup(str(ed_res["system_name"]), sys_name, target_component="Setup")
                 slot_receipts["external_data"] = {"source_system": ed_res["system_name"], "staged_anf": staged_anf}
 
-            if has_scdoc:
+            if manual_geometry:
+                # Skip automatic geometry creation; human supplies geometry during mandatory geometry pause
+                pass
+            elif has_scdoc:
                 staged_dir = os.path.join(out_dir_abs, "staged_inputs")
                 os.makedirs(staged_dir, exist_ok=True)
                 src_geom = str(geom_cfg["scdoc_path"])
@@ -744,6 +789,12 @@ def execute_warpage_plan(
         ).strip()
         for s_name in mech_slots:
             current_slot = s_name
+            slot_out_path = os.path.join(receipts_dir, f"{s_name}.json")
+            if resume and s_name in completed_slots and os.path.isfile(slot_out_path):
+                with open(slot_out_path, "r", encoding="utf-8") as rf_prev:
+                    slot_receipts[s_name] = json.load(rf_prev)
+                print(f"[PROG] resume skipping completed slot: {s_name}", flush=True)
+                continue
             print(f"[PROG] running slot: {s_name} (system={sys_name})", flush=True)
             if s_name == "solve" and channel == "ws":
                 raise NotImplementedError("WS injection channel is reserved and not yet implemented; use --channel bridge.")
@@ -849,6 +900,7 @@ def execute_warpage_plan(
                         setattr(slot_err, "_hpc_info", hpc_info)
                     raise
             slot_receipts[s_name] = resp.get("slot_data") or resp
+            _record_checkpoint(s_name, slot_out_path)
             _maybe_pause(s_name)
 
     except Exception as exec_err:
@@ -1143,6 +1195,9 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
     parser.add_argument("--allow-safe-core-fallback", action="store_true", help="Alias for --autofix on.")
     parser.add_argument("--channel", choices=["bridge", "ws"], default="bridge", help="Mechanical command channel (bridge default; ws fails closed as NOT_IMPLEMENTED).")
     parser.add_argument("--manage-wb", action="store_true", help="Launch and gracefully close a dedicated Workbench bridge process.")
+    parser.add_argument("--reuse-wbpj", default=None, help="Existing .wbpj project path to open and reuse.")
+    parser.add_argument("--manual-geometry", action="store_true", help="Skip auto geometry and wait at mandatory geometry pause.")
+    parser.add_argument("--resume", action="store_true", help="Resume an incomplete/failed run directory from checkpoint_manifest.json.")
     parser.add_argument("--dd-scope", choices=["bottom", "top", "all"], default=None, help="Override measurement surface / diagnostic scope.")
     parser.add_argument("--unit", choices=["um", "mm"], default="um", help="Display unit (internal contract always stores um).")
     parser.add_argument("--mesh-element-size", type=float, default=None, help="Override mesh element size (mm).")
@@ -1200,6 +1255,14 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
     else:
         resolved_port = int(args.port)
 
+    if args.reuse_wbpj:
+        if not os.path.isfile(args.reuse_wbpj):
+            sys.stderr.write(f"[FAIL] --reuse-wbpj file not found: {args.reuse_wbpj}\n")
+            return EXIT_CONTRACT_ERROR
+        raw_plan.setdefault("lifecycle", {})["reuse_wbpj"] = os.path.abspath(args.reuse_wbpj)
+    if args.manual_geometry:
+        raw_plan.setdefault("geometry", {})["manual_geometry"] = True
+
     return execute_warpage_plan(
         raw_plan=raw_plan,
         out_dir=args.out_dir,
@@ -1210,6 +1273,7 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
         port=resolved_port,
         auto=bool(args.auto),
         manage_wb=bool(args.manage_wb),
+        resume=bool(args.resume),
     )
 
 

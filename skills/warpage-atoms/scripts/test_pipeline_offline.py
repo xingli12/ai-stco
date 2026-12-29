@@ -537,6 +537,77 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         self.assertEqual(fd["failure_category"], "TRACE_NOT_IMPORTED")
         self.assertIsNotNone(fd.get("external_data"))
 
+    def test_checkpoint_resume_manual_geometry_and_reuse_wbpj_guard(self) -> None:
+        # 1. --reuse-wbpj missing file fails closed (rc=2)
+        rc_miss = WP.run_pipeline_cli(["--out-dir", os.path.join(self.tmpdir, "miss_wbpj"), "--reuse-wbpj", "no_such.wbpj", "--mock"])
+        self.assertEqual(rc_miss, 2)
+
+        # 2. --manual-geometry triggers mandatory waiting_geometry.flag even with auto=True
+        seen = []
+
+        def _wait(wf: str, cf: str) -> None:
+            seen.append(os.path.basename(wf))
+            with open(cf, "w", encoding="utf-8") as f:
+                f.write("CONTINUE\n")
+
+        p_mg = WP.load_default_plan()
+        p_mg.setdefault("geometry", {})["manual_geometry"] = True
+        out_mg = os.path.join(self.tmpdir, "run_mg")
+        rc_mg = WP.execute_warpage_plan(p_mg, out_mg, mock=True, auto=True, pause_wait_fn=_wait)
+        self.assertEqual(rc_mg, 0)
+        self.assertIn("waiting_geometry.flag", seen)
+        self.assertTrue(os.path.isfile(os.path.join(out_mg, "checkpoint_manifest.json")))
+
+        # 3. Completed PASS directory stays immutable even with --resume!
+        rc_pass_res = WP.execute_warpage_plan(p_mg, out_mg, mock=True, resume=True, pause_wait_fn=_wait)
+        self.assertEqual(rc_pass_res, 2)
+
+        # 4. Incomplete directory (failed at solve) resumes & skips already-completed slots
+        out_res = os.path.join(self.tmpdir, "run_resume")
+        ran_slots = []
+        fail_once = {"solve": True}
+
+        class _FailOnceBridge:
+            def ping(self) -> dict:
+                return {"pong": True}
+
+            def inspect_project(self) -> dict:
+                return {"systems": [{"name": "SYS"}]}
+
+            def ed_upsert_material(self, **kw) -> dict:
+                return {"ok": True}
+
+            def sync_and_open_mechanical(self, **kw) -> dict:
+                return {"ok": True}
+
+            def run_mech_slot(self, slot_name: str, result_file: str = "", **kw) -> dict:
+                ran_slots.append(slot_name)
+                if slot_name == "solve" and fail_once["solve"]:
+                    fail_once["solve"] = False
+                    raise RuntimeError("transient_boom")
+                data = {"slot_ok": True, "material_audit_verdict": "VERIFIED", "thermal_condition": {"active_count": 1}}
+                if slot_name == "results":
+                    nodes = [[float(x), float(y), 0.0, 10.0 - 0.2 * (x * x + y * y)] for x in range(5) for y in range(5)]
+                    with open(os.path.join(out_res, "surface_nodes.json"), "w", encoding="utf-8") as sf:
+                        json.dump({"nodes": nodes}, sf)
+                    data.update({"uz_max_um": 10.0, "uz_min_um": 0.0, "uz_range_um": 10.0, "mesh_nodes": 100, "mesh_elements": 20, "thermal_condition_count": 1, "reaction_force_z_n": 0.0})
+                if result_file:
+                    with open(result_file, "w", encoding="utf-8") as rf:
+                        json.dump(data, rf)
+                return {"slot_data": data}
+
+        p_res = WP.load_default_plan()
+        p_res["solver"]["hpc_precheck"] = False
+        rc1 = WP.execute_warpage_plan(p_res, out_res, mock=False, client=_FailOnceBridge())
+        self.assertEqual(rc1, 4)
+        self.assertEqual(ran_slots, ["import_trace", "mesh", "settings", "solve"])
+
+        ran_slots.clear()
+        rc2 = WP.execute_warpage_plan(p_res, out_res, mock=False, client=_FailOnceBridge(), resume=True)
+        self.assertEqual(rc2, 0)
+        # import_trace, mesh, settings were skipped via checkpoint_manifest.json!
+        self.assertEqual(ran_slots, ["solve", "results"])
+
 
 if __name__ == "__main__":
     unittest.main()
