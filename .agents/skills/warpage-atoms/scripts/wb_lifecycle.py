@@ -190,6 +190,7 @@ def _is_pid_alive(pid: int) -> bool:
     if int(pid) <= 0:
         return False
     if os.name == "nt":
+        import re
         try:
             res = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
@@ -197,7 +198,7 @@ def _is_pid_alive(pid: int) -> bool:
                 text=True,
                 timeout=10,
             )
-            return str(int(pid)) in (res.stdout or "")
+            return bool(re.search(rf"\b{int(pid)}\b", res.stdout or ""))
         except Exception:
             return False
     try:
@@ -213,7 +214,7 @@ def graceful_close_wb(
     save_before_close: bool = True,
     wbpj_path: Optional[str] = None,
     kill_own_tree: bool = True,
-    wait_timeout_sec: float = 20.0,
+    wait_timeout_sec: float = 3.0,
     poll_interval_sec: float = 0.5,
     pid_alive_fn: Optional[Any] = None,
     force_kill_fn: Optional[Any] = None,
@@ -221,7 +222,8 @@ def graceful_close_wb(
     """
     Graceful shutdown protocol:
     1. Save & shutdown via bridge (never close unsaved dirty project!)
-    2. Poll own RunWB2_pid until exited (up to wait_timeout_sec)
+    2. Briefly poll own RunWB2_pid (default 3s, since bridge tool_shutdown stops TCP/HUD
+       without terminating RunWB2.exe itself—longer waits just idle-hang every run)
     3. Force-terminate own PID tree ONLY if still alive after graceful wait or shutdown failed.
     """
     shutdown_sent = False
