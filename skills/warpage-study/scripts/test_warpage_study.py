@@ -364,8 +364,9 @@ class TestWarpageStudy(unittest.TestCase):
 
         mode_holder = {"mode": "ok"}
 
-        def _fake_pipeline(raw_plan: Dict[str, Any], out_dir: str, mock: bool, override_slots: tuple, client: Any) -> int:
+        def _fake_pipeline(raw_plan: Dict[str, Any], out_dir: str, mock: bool, override_slots: tuple, client: Any, allow_safe_core_fallback: bool = False) -> int:
             self.assertFalse(mock)
+            self.assertTrue(allow_safe_core_fallback)
             calls.append({"system_name": raw_plan["system_name"], "slots": list(override_slots), "out_dir": out_dir})
             os.makedirs(out_dir, exist_ok=True)
             if mode_holder["mode"] == "ok":
@@ -416,7 +417,8 @@ class TestWarpageStudy(unittest.TestCase):
         # 6. Verify default plan (body_map key!) passes REAL warpage_pipeline.validate_and_normalize_plan
         captured_plans: List[Dict[str, Any]] = []
 
-        def _capture_pipeline(raw_plan: Dict[str, Any], out_dir: str, mock: bool, override_slots: tuple, client: Any) -> int:
+        def _capture_pipeline(raw_plan: Dict[str, Any], out_dir: str, mock: bool, override_slots: tuple, client: Any, allow_safe_core_fallback: bool = False) -> int:
+            self.assertTrue(allow_safe_core_fallback)
             captured_plans.append(json.loads(json.dumps(raw_plan)))
             os.makedirs(out_dir, exist_ok=True)
             with open(os.path.join(out_dir, "result.json"), "w", encoding="utf-8") as f:
@@ -486,6 +488,44 @@ class TestWarpageStudy(unittest.TestCase):
         self.assertEqual(events[:3], ["set_cte", "refresh", "solve"])
         st = O._read_json(os.path.join(self.proj, "02_state", "state.json"))
         self.assertEqual(st["budget"]["consumed"], 1)
+
+        # 9. Verify FAIL dict is NOT cached & does NOT raise KeyError; rc=5 refunds budget & sets BLOCKED_LICENSE
+        proj_fail = os.path.join(self.tmpdir, "proj_fail")
+        p_f = os.path.join(self.tmpdir, "pf.json")
+        c_f = os.path.join(self.tmpdir, "cf.json")
+        with open(p_f, "w", encoding="utf-8") as f:
+            json.dump({"tref_c": 175.0, "input_files": []}, f)
+        with open(c_f, "w", encoding="utf-8") as f:
+            json.dump({"cases": []}, f)
+        O.init_project(proj_fail, p_f, c_f, max_solves=5)
+        O.lock_project(proj_fail, "qa")
+        sum_fail = CD.run_direct_study(
+            proj_fail,
+            cfg,
+            lambda leg, t, m, c, rnd, prep, odir: {"status": "FAIL", "reason": "PIPELINE_RC_4"},
+            lambda m, t, c: {"updated": True},
+            lambda m: cfg["baseline_snapshots"][m],
+            lambda: {"saved": True},
+        )
+        self.assertEqual(sum_fail["overall"], "SOLVE_FAILED")
+        self.assertIn("PIPELINE_RC_4", sum_fail["aborted_reason"])
+        rs_fail = O._read_json(os.path.join(proj_fail, "03_runs", "direct", "resume_state.json"))
+        self.assertEqual(rs_fail.get("solves") or {}, {})
+
+        proj_lic = os.path.join(self.tmpdir, "proj_lic")
+        O.init_project(proj_lic, p_f, c_f, max_solves=5)
+        O.lock_project(proj_lic, "qa")
+        sum_lic = CD.run_direct_study(
+            proj_lic,
+            cfg,
+            lambda leg, t, m, c, rnd, prep, odir: {"status": "FAIL", "rc": 5, "failure_category": "BLOCKED_LICENSE", "reason": "NO_LIC"},
+            lambda m, t, c: {"updated": True},
+            lambda m: cfg["baseline_snapshots"][m],
+            lambda: {"saved": True},
+        )
+        self.assertEqual(sum_lic["overall"], "BLOCKED_LICENSE")
+        st_lic = O._read_json(os.path.join(proj_lic, "02_state", "state.json"))
+        self.assertEqual(st_lic["budget"]["consumed"], 0)
 
 
 if __name__ == "__main__":

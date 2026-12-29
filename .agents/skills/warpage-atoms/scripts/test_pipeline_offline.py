@@ -193,6 +193,7 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
 
         plan["solver"]["cores"] = 16
         plan["solver"]["allow_safe_core_fallback"] = False
+        plan["solver"]["hpc_precheck"] = False
         out_no_retry = os.path.join(self.tmpdir, "run_hpc_no_retry")
         b_hpc1 = _HpcCoreFailBridge()
         b_hpc1._current_out_dir = out_no_retry
@@ -203,6 +204,7 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         # 3. With explicit allow_safe_core_fallback=True -> falls back to 4 cores once & writes autofix_note.json
         plan_fb = json.loads(json.dumps(plan))
         plan_fb["solver"]["allow_safe_core_fallback"] = True
+        plan_fb["solver"]["hpc_precheck"] = False
         out_retry = os.path.join(self.tmpdir, "run_hpc_retry")
         b_hpc2 = _HpcCoreFailBridge()
         b_hpc2._current_out_dir = out_retry
@@ -315,6 +317,56 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
             pause_wait_fn=_fake_wait,
         )
         self.assertIn("waiting_geometry.flag", seen_flags)
+
+    def test_hpc_precheck_solve_out_parse_stale_guard_and_dynamic_fallback(self) -> None:
+        import time
+
+        # 1. SYS name mapping ('SYS 6' -> 'SYS-6')
+        so_path = WP.resolve_solve_out_path(r"C:\proj\pkg.wbpj", "SYS 6")
+        self.assertTrue(so_path.replace("\\", "/").endswith("pkg_files/dp0/SYS-6/MECH/solve.out"))
+
+        # 2. Precheck: avail=8 & requested=10 -> downgrade to 4 (1 core = 1 anshpc)
+        lm_8 = lambda feat: "Users of anshpc:  (Total of 12 licenses issued;  Total of 4 licenses in use)"
+        pre_fail = WP.probe_hpc_licenses(10, lmstat_fn=lm_8)
+        self.assertTrue(pre_fail["downgraded"])
+        self.assertEqual(pre_fail["approved_cores"], 4)
+        self.assertEqual(pre_fail["available"], 8)
+
+        # Precheck: avail=10 & requested=10 -> approve 10
+        lm_10 = lambda feat: "Users of anshpc:  (Total of 12 licenses issued;  Total of 2 licenses in use)"
+        pre_ok = WP.probe_hpc_licenses(10, lmstat_fn=lm_10)
+        self.assertFalse(pre_ok["downgraded"])
+        self.assertEqual(pre_ok["approved_cores"], 10)
+
+        # Precheck: probe error when cores>4 -> fail-closed to 4
+        pre_err = WP.probe_hpc_licenses(8, lmstat_fn=lambda feat: (_ for _ in ()).throw(RuntimeError("lmutil missing")))
+        self.assertTrue(pre_err["downgraded"])
+        self.assertEqual(pre_err["approved_cores"], 4)
+
+        # 3. Dynamic fallback formula: 10/8 -> 8 cores (NOT hardcoded 4)
+        self.assertEqual(WP.compute_hpc_fallback_cores(10, 8), 8)
+        self.assertEqual(WP.compute_hpc_fallback_cores(10, 2), 4)
+        self.assertEqual(WP.compute_hpc_fallback_cores(6, None), 4)
+
+        # 4. solve.out parser + stale mtime guard
+        fake_so = os.path.join(self.tmpdir, "solve.out")
+        with open(fake_so, "w", encoding="utf-8") as f:
+            f.write(
+                "*** ERROR ***\n"
+                "ANSYS LICENSE MANAGER ERROR: Not enough Ansys Mechanical APDL - HPC licenses 10/8\n"
+                "whybad= -1070\n"
+            )
+        now = time.time()
+        fresh = WP.parse_hpc_license_from_solve_out(fake_so, min_mtime=now - 5.0)
+        self.assertTrue(fresh["matched"])
+        self.assertEqual(fresh["requested"], 10)
+        self.assertEqual(fresh["available"], 8)
+        self.assertIn("-1070", fresh["whybad"])
+
+        # Stale solve.out (mtime older than solve_start_ts) MUST be ignored
+        stale = WP.parse_hpc_license_from_solve_out(fake_so, min_mtime=now + 60.0)
+        self.assertFalse(stale["matched"])
+        self.assertTrue(stale.get("stale"))
 
 
 if __name__ == "__main__":

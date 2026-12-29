@@ -129,6 +129,143 @@ def _is_hpc_core_limit_error(msg: str, requested_cores: int) -> bool:
     return any(k in low for k in _HPC_CORE_KEYWORDS)
 
 
+def resolve_solve_out_path(wbpj_path: Optional[str], system_name: str) -> Optional[str]:
+    """Map <project>.wbpj + system_name (e.g. 'SYS 6') -> <project>_files/dp0/SYS-6/MECH/solve.out."""
+    if not wbpj_path or not system_name:
+        return None
+    stem, _ = os.path.splitext(os.path.abspath(str(wbpj_path)))
+    sys_dir = str(system_name).strip().replace(" ", "-")
+    return os.path.join(f"{stem}_files", "dp0", sys_dir, "MECH", "solve.out")
+
+
+def compute_hpc_fallback_cores(requested_cores: int, available_licenses: Optional[int] = None) -> int:
+    """1 core = 1 anshpc license. Dynamic fallback: max(4, min(requested_cores, available))."""
+    cur = int(requested_cores)
+    if available_licenses is None:
+        return 4
+    return max(4, min(cur, int(available_licenses)))
+
+
+def parse_hpc_license_from_solve_out(solve_out_path: Optional[str], min_mtime: float = 0.0) -> Dict[str, Any]:
+    """
+    Parse fresh MECH/solve.out for 'Not enough ... HPC licenses N/M' and 'whybad'.
+    Ignores stale solve.out files whose mtime < min_mtime (when min_mtime > 0).
+    """
+    import re
+
+    if not solve_out_path or not os.path.isfile(solve_out_path):
+        return {"matched": False, "path": solve_out_path, "reason": "MISSING"}
+    if min_mtime > 0.0:
+        try:
+            mt = os.path.getmtime(solve_out_path)
+            if mt + 1e-3 < float(min_mtime):
+                return {"matched": False, "stale": True, "path": solve_out_path, "mtime": mt, "min_mtime": min_mtime}
+        except OSError:
+            return {"matched": False, "path": solve_out_path, "reason": "STAT_ERROR"}
+
+    try:
+        with open(solve_out_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return {"matched": False, "path": solve_out_path, "reason": "READ_ERROR"}
+
+    m = re.search(r"Not enough[^\r\n]*?licenses?\s+(\d+)\s*/\s*(\d+)", text, re.IGNORECASE)
+    if not m:
+        return {"matched": False, "path": solve_out_path}
+
+    req_n = int(m.group(1))
+    avail_n = int(m.group(2))
+    mw = re.search(r"whybad[^\r\n]*", text, re.IGNORECASE)
+    whybad = mw.group(0).strip() if mw else ""
+    start = max(0, m.start() - 120)
+    end = min(len(text), m.end() + 200)
+    excerpt = text[start:end].strip()
+    return {
+        "matched": True,
+        "path": solve_out_path,
+        "requested": req_n,
+        "available": avail_n,
+        "whybad": whybad,
+        "excerpt": excerpt,
+    }
+
+
+def probe_hpc_licenses(
+    requested_cores: int,
+    lmstat_fn: Optional[Any] = None,
+    feature: str = "anshpc",
+) -> Dict[str, Any]:
+    """
+    Fail-closed HPC license precheck when requested_cores > 4 (1 core = 1 anshpc license).
+    If issued - in_use >= requested_cores -> approve requested_cores.
+    If insufficient or probe fails -> fall back to 4 cores (authoritative retry still uses solve.out).
+    """
+    import re
+
+    req = int(requested_cores)
+    if req <= 4:
+        return {"checked": False, "requested_cores": req, "approved_cores": req, "downgraded": False}
+
+    raw_out = ""
+    try:
+        if lmstat_fn is not None:
+            raw_out = str(lmstat_fn(feature))
+        else:
+            res = subprocess.run(
+                ["lmutil", "lmstat", "-a", "-f", feature],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            raw_out = (res.stdout or "") + "\n" + (res.stderr or "")
+    except Exception as ex:
+        return {
+            "checked": True,
+            "requested_cores": req,
+            "approved_cores": 4,
+            "downgraded": True,
+            "reason": f"PRECHECK_FAILED_FAIL_CLOSED: {ex}",
+        }
+
+    m = re.search(
+        rf"Users of\s+{re.escape(feature)}\s*:\s*\(\s*Total of\s+(\d+)\s+licenses?\s+issued;\s*Total of\s+(\d+)\s+licenses?\s+in use\s*\)",
+        raw_out,
+        re.IGNORECASE,
+    )
+    if not m:
+        return {
+            "checked": True,
+            "requested_cores": req,
+            "approved_cores": 4,
+            "downgraded": True,
+            "reason": "PRECHECK_PARSE_FAILED_FAIL_CLOSED",
+        }
+
+    issued = int(m.group(1))
+    in_use = int(m.group(2))
+    avail = max(0, issued - in_use)
+    if avail >= req:
+        return {
+            "checked": True,
+            "requested_cores": req,
+            "approved_cores": req,
+            "issued": issued,
+            "in_use": in_use,
+            "available": avail,
+            "downgraded": False,
+        }
+    return {
+        "checked": True,
+        "requested_cores": req,
+        "approved_cores": 4,
+        "issued": issued,
+        "in_use": in_use,
+        "available": avail,
+        "downgraded": True,
+        "reason": f"INSUFFICIENT_ANSHPC_PRECHECK: need={req}, avail={avail}",
+    }
+
+
 def validate_and_normalize_plan(
     raw_plan: Dict[str, Any],
     override_slots: Optional[Sequence[str]] = None,
@@ -528,10 +665,34 @@ def execute_warpage_plan(
             _maybe_pause("ed_materials")
 
         mech_slots = [s for s in slots if s in SB.VALID_MECH_SLOTS]
+        wbpj_hint = str(
+            plan.get("wbpj_path")
+            or proj_info.get("wbpj_path")
+            or proj_info.get("project_path")
+            or ""
+        ).strip()
         for s_name in mech_slots:
             current_slot = s_name
             if s_name == "solve" and channel == "ws":
                 raise NotImplementedError("WS injection channel is reserved and not yet implemented; use --channel bridge.")
+            if s_name == "solve":
+                req_c_pre = int((plan.get("solver") or {}).get("cores", 4))
+                if req_c_pre > 4 and bool((plan.get("solver") or {}).get("hpc_precheck", True)):
+                    pre_res = probe_hpc_licenses(req_c_pre)
+                    slot_receipts["hpc_precheck"] = pre_res
+                    if pre_res.get("downgraded"):
+                        plan.setdefault("solver", {}).update({"cores": int(pre_res["approved_cores"])})
+                        if pre_res.get("available") is not None:
+                            plan["solver"].update({"hpc_capacity": int(pre_res["available"])})
+                        pre_set_out = os.path.join(receipts_dir, "settings_precheck.json")
+                        pre_set_code = SB.bundle_mech_slot("settings", plan, pre_set_out)
+                        bridge.run_mech_slot(
+                            slot_name="settings",
+                            script_code=pre_set_code,
+                            result_file=pre_set_out,
+                            system_name=sys_name,
+                            refresh_model=False,
+                        )
             slot_out_path = os.path.join(receipts_dir, f"{s_name}.json")
             script_code = SB.bundle_mech_slot(
                 slot_name=s_name,
@@ -543,6 +704,7 @@ def execute_warpage_plan(
                     "views_dir": views_dir,
                 },
             )
+            solve_start_ts = time.time() if s_name == "solve" else 0.0
             try:
                 resp = bridge.run_mech_slot(
                     slot_name=s_name,
@@ -554,15 +716,34 @@ def execute_warpage_plan(
             except Exception as slot_err:
                 req_cores = int((plan.get("solver") or {}).get("cores", 4))
                 allow_fb = bool((plan.get("solver") or {}).get("allow_safe_core_fallback", False))
-                if s_name == "solve" and allow_fb and _is_hpc_core_limit_error(str(slot_err), req_cores):
-                    safe_cores = 4
-                    plan["solver"]["cores"] = safe_cores
+                solve_out_path = (
+                    (plan.get("solver") or {}).get("solve_out_path")
+                    or resolve_solve_out_path(wbpj_hint, sys_name)
+                )
+                hpc_info = (
+                    parse_hpc_license_from_solve_out(solve_out_path, min_mtime=solve_start_ts)
+                    if s_name == "solve"
+                    else {"matched": False}
+                )
+                hpc_hit = _is_hpc_core_limit_error(str(slot_err), req_cores) or (
+                    req_cores > 4 and bool(hpc_info.get("matched"))
+                )
+                if s_name == "solve" and allow_fb and hpc_hit:
+                    avail_lic = hpc_info.get("available")
+                    safe_cores = compute_hpc_fallback_cores(req_cores, avail_lic)
+                    plan.setdefault("solver", {}).update({"cores": safe_cores})
+                    if avail_lic is not None:
+                        plan["solver"].update({"hpc_capacity": int(avail_lic)})
                     _write_json(
                         os.path.join(out_dir_abs, "autofix_note.json"),
                         {
                             "reason": "HPC_PARALLEL_CORE_LIMIT",
                             "original_cores": req_cores,
                             "fallback_cores": safe_cores,
+                            "avail": avail_lic,
+                            "whybad": hpc_info.get("whybad", ""),
+                            "solve_out_path": solve_out_path,
+                            "solve_out_excerpt": hpc_info.get("excerpt", ""),
                             "original_error": str(slot_err),
                             "timestamp_utc": _utc_now_iso(),
                         },
@@ -590,12 +771,30 @@ def execute_warpage_plan(
                         refresh_model=False,
                     )
                 else:
+                    if s_name == "solve" and hpc_info.get("matched"):
+                        setattr(slot_err, "_hpc_info", hpc_info)
                     raise
             slot_receipts[s_name] = resp.get("slot_data") or resp
             _maybe_pause(s_name)
 
     except Exception as exec_err:
         err_msg = str(exec_err)
+        hpc_meta = getattr(exec_err, "_hpc_info", None)
+        if hpc_meta and hpc_meta.get("matched"):
+            _write_json(
+                os.path.join(out_dir_abs, "fail_diag.json"),
+                {
+                    "failure_category": "HPC_CORES",
+                    "failed_slot": current_slot,
+                    "error": err_msg,
+                    "hpc_info": hpc_meta,
+                    "solve_out_excerpt": hpc_meta.get("excerpt", ""),
+                    "timestamp_utc": _utc_now_iso(),
+                },
+            )
+            write_ai_context(out_dir_abs, current_slot, err_msg)
+            print(f"[FAIL:HPC_CORES] {err_msg}", file=sys.stderr)
+            return EXIT_SOLVER_FAIL
         if _is_license_blocked_error(err_msg):
             _write_json(
                 os.path.join(out_dir_abs, "fail_diag.json"),

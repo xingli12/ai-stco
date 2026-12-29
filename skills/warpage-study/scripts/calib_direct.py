@@ -529,6 +529,29 @@ def run_direct_study(
     doe_rows: List[Dict[str, Any]] = []
     doe_state = "NOT_RUN"
 
+    def _refund_budget_one() -> None:
+        state_path = os.path.join(project_dir, "02_state", "state.json")
+        if os.path.isfile(state_path):
+            st = _read_json(state_path)
+            b = st.get("budget")
+            if isinstance(b, dict) and int(b.get("consumed", 0)) > 0:
+                b["consumed"] = int(b["consumed"]) - 1
+                b["remaining"] = int(b.get("max_solves", 0)) - int(b["consumed"])
+                _write_json(state_path, st)
+
+    def _validate_solve_result(res: Dict[str, Any], leg_name: str, t_val: float) -> Dict[str, Any]:
+        if not isinstance(res, dict):
+            raise RuntimeError(f"SOLVE_FAILED ({leg_name} T={t_val:g}C): invalid result type {type(res).__name__}")
+        status_s = str(res.get("status", "PASS")).upper()
+        if status_s != "PASS":
+            if res.get("rc") == 5 or str(res.get("failure_category", "")).upper() == "BLOCKED_LICENSE" or status_s == "BLOCKED_LICENSE":
+                _refund_budget_one()
+                raise LicenseBlockedError(str(res.get("reason") or "BLOCKED_LICENSE"))
+            raise RuntimeError(f"SOLVE_FAILED ({leg_name} T={t_val:g}C): {res.get('reason') or status_s}")
+        if "uz_range_um" not in res:
+            raise RuntimeError(f"SOLVE_FAILED ({leg_name} T={t_val:g}C): missing uz_range_um in PASS result")
+        return res
+
     def _set_cte_and_refresh(m_name: str, t_val: float, c_ppm: float) -> Any:
         res = ed_set_cte_fn(m_name, t_val, c_ppm)
         if ed_refresh_fn is not None:
@@ -589,7 +612,8 @@ def run_direct_study(
                                     _write_json(os.path.join(direct_dir, "budget_exhausted.json"), b_state)
                                     raise StopIteration("BUDGET_EXHAUSTED")
                                 prep_needed = leg not in prepped_legs
-                                sim_res = solve_fn(leg, temp, mat_name, cte_ppm, rnd, prep_needed, out_dir)
+                                raw_res = solve_fn(leg, temp, mat_name, cte_ppm, rnd, prep_needed, out_dir)
+                                sim_res = _validate_solve_result(raw_res, leg, temp)
                                 if prep_needed:
                                     prepped_legs.add(leg)
                                 done_solves[rkey] = sim_res
@@ -677,7 +701,8 @@ def run_direct_study(
                     if not allowed:
                         aborted_reason = "BUDGET_EXHAUSTED"
                         raise StopIteration("BUDGET_EXHAUSTED")
-                    sim_res = solve_fn(leg, temp, mat_name, cte_ppm, 0, leg not in prepped_legs, os.path.join(solves_dir, rkey))
+                    raw_res = solve_fn(leg, temp, mat_name, cte_ppm, 0, leg not in prepped_legs, os.path.join(solves_dir, rkey))
+                    sim_res = _validate_solve_result(raw_res, leg, temp)
                     prepped_legs.add(leg)
                     done_solves[rkey] = sim_res
                 meas_uz = (measured_uz.get(t_key) or {}).get(leg)
@@ -721,7 +746,8 @@ def run_direct_study(
                             if not allowed:
                                 aborted_reason = "BUDGET_EXHAUSTED"
                                 raise StopIteration("BUDGET_EXHAUSTED")
-                            sim_res = solve_fn(leg, temp, mat_name, cte_ppm, 0, leg not in prepped_legs, os.path.join(solves_dir, rkey))
+                            raw_res = solve_fn(leg, temp, mat_name, cte_ppm, 0, leg not in prepped_legs, os.path.join(solves_dir, rkey))
+                            sim_res = _validate_solve_result(raw_res, leg, temp)
                             prepped_legs.add(leg)
                             done_solves[rkey] = sim_res
                         doe_rows.append({
@@ -739,6 +765,12 @@ def run_direct_study(
     except LicenseBlockedError:
         aborted_reason = "BLOCKED_LICENSE"
         overall = "BLOCKED_LICENSE"
+    except RuntimeError as rt_err:
+        if str(rt_err).startswith("SOLVE_FAILED"):
+            aborted_reason = str(rt_err)
+            overall = "SOLVE_FAILED"
+        else:
+            raise
     except StopIteration as stop:
         overall = str(stop)
         aborted_reason = str(stop)
@@ -913,6 +945,7 @@ def build_live_solve_fn(
             else ("import_trace", "settings", "solve", "results")
         )
 
+        allow_fb = bool(direct_cfg.get("allow_safe_core_fallback", True))
         try:
             rc = int(
                 exec_fn(
@@ -920,6 +953,7 @@ def build_live_solve_fn(
                     out_dir=out_dir,
                     mock=False,
                     override_slots=override_slots,
+                    allow_safe_core_fallback=allow_fb,
                     client=client,
                 )
             )
@@ -935,13 +969,22 @@ def build_live_solve_fn(
         if rc != 0:
             fail_diag_p = os.path.join(os.path.abspath(out_dir), "fail_diag.json")
             reason = f"PIPELINE_RC_{rc}"
+            fail_cat = "BLOCKED_LICENSE" if rc == 5 else ""
             if os.path.isfile(fail_diag_p):
                 try:
                     fd = _read_json(fail_diag_p)
-                    reason = f"{reason}: {fd.get('failure_category') or ''} {fd.get('error') or ''}".strip()
+                    fail_cat = str(fd.get("failure_category") or fail_cat)
+                    reason = f"{reason}: {fail_cat} {fd.get('error') or ''}".strip()
                 except Exception:
                     pass
-            return {"status": "FAIL", "source": "real_solve", "reason": reason, "rc": rc, "slots_used": list(override_slots)}
+            return {
+                "status": "FAIL",
+                "source": "real_solve",
+                "reason": reason,
+                "failure_category": fail_cat or None,
+                "rc": rc,
+                "slots_used": list(override_slots),
+            }
 
         if not os.path.isfile(result_path):
             return {
