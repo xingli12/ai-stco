@@ -508,8 +508,11 @@ def tool_inspect_project(params):
             "materials": materials,
         })
 
+    cur_wbpj = unicode(_LAST_SAVED_WBPJ or "")
     return {
         "systems": systems_info,
+        "wbpj_path": cur_wbpj,
+        "project_path": cur_wbpj,
     }
 
 
@@ -1248,12 +1251,15 @@ _LAST_ACTION = "init"
 
 def tool_get_status(params):
     systems = list(GetAllSystems())
+    cur_wbpj = unicode(_LAST_SAVED_WBPJ or "")
     return {
         "running": bool(_SERVER_RUNNING),
         "port": BRIDGE_PORT,
         "pid": System.Diagnostics.Process.GetCurrentProcess().Id,
         "last_action": _LAST_ACTION,
         "system_count": len(systems),
+        "wbpj_path": cur_wbpj,
+        "project_path": cur_wbpj,
         "recent_events": list(_BRIDGE_LOG_EVENTS[-20:]),
     }
 

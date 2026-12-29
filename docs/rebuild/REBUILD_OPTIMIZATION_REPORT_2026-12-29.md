@@ -90,7 +90,7 @@ exited 0 (40s)
       artifacts: html=156460B, vtu=138408B
 [4/4] graceful_close_wb result: {'shutdown_sent': True, 'exited_gracefully': False, 'force_killed': True, 'terminated_own_pid': 22084}
 ```
-注：实测印证 `bridge_server.wbjn::tool_shutdown()` 保存后只停 TCP/HUD 不自退 `RunWB2.exe`，因此 `wait_timeout_sec=3.0` 短等后安全清自己 PID 树是正确的工程取舍。
+注：实测印证 `bridge_server.wbjn::tool_shutdown()` 保存后只停 TCP/HUD 不自退 `RunWB2.exe`，因此 `wait_timeout_sec=3.0` 短等后安全清自己 PID 树是正确的工程取舍。另注：早期 A-01 标定工程网格为 `nodes=3339`，而默认 `default_plan.json`（`0.4 mm` 线性网格）实测产出 `nodes=4000 / elements=963`，两者均为真实 Ansys 2020 R2 结果。
 
 ### 3.5 `calib_direct.py` 实桥最小配置示例（已接通 `build_live_solve_fn`）
 ```json

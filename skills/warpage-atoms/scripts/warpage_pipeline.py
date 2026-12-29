@@ -190,6 +190,27 @@ def parse_hpc_license_from_solve_out(solve_out_path: Optional[str], min_mtime: f
     }
 
 
+def resolve_lmutil_exe() -> Optional[str]:
+    """Resolve lmutil executable: PATH -> %AWP_ROOT202%/../Shared Files/Licensing -> common paths."""
+    found = shutil.which("lmutil")
+    if found and os.path.isfile(found):
+        return os.path.abspath(found)
+    awp = os.environ.get("AWP_ROOT202", "").strip()
+    cands: List[str] = []
+    if awp:
+        cands.append(os.path.normpath(os.path.join(awp, "..", "Shared Files", "Licensing", "winx64", "lmutil.exe")))
+        cands.append(os.path.normpath(os.path.join(awp, "licensingclient", "winx64", "lmutil.exe")))
+    cands.extend([
+        r"D:\ProgramData\ANSYS Inc\Shared Files\Licensing\winx64\lmutil.exe",
+        r"C:\Program Files\ANSYS Inc\Shared Files\Licensing\winx64\lmutil.exe",
+        r"C:\Program Files\Ansys Inc\Shared Files\Licensing\winx64\lmutil.exe",
+    ])
+    for c in cands:
+        if os.path.isfile(c):
+            return os.path.abspath(c)
+    return None
+
+
 def probe_hpc_licenses(
     requested_cores: int,
     lmstat_fn: Optional[Any] = None,
@@ -207,12 +228,22 @@ def probe_hpc_licenses(
         return {"checked": False, "requested_cores": req, "approved_cores": req, "downgraded": False}
 
     raw_out = ""
+    lmutil_exe: Optional[str] = None
     try:
         if lmstat_fn is not None:
             raw_out = str(lmstat_fn(feature))
         else:
+            lmutil_exe = resolve_lmutil_exe()
+            if not lmutil_exe:
+                return {
+                    "checked": True,
+                    "requested_cores": req,
+                    "approved_cores": 4,
+                    "downgraded": True,
+                    "reason": "LMUTIL_NOT_FOUND",
+                }
             res = subprocess.run(
-                ["lmutil", "lmstat", "-a", "-f", feature],
+                [lmutil_exe, "lmstat", "-a", "-f", feature],
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -224,6 +255,7 @@ def probe_hpc_licenses(
             "requested_cores": req,
             "approved_cores": 4,
             "downgraded": True,
+            "lmutil_exe": lmutil_exe,
             "reason": f"PRECHECK_FAILED_FAIL_CLOSED: {ex}",
         }
 
@@ -652,18 +684,35 @@ def execute_warpage_plan(
         if mandatory_geom_pause:
             _maybe_pause("geometry", mandatory=True)
 
+        wbpj_hint = str(
+            plan.get("wbpj_path")
+            or proj_info.get("wbpj_path")
+            or proj_info.get("project_path")
+            or ""
+        ).strip()
+        # Ensure managed blank projects have a concrete .wbpj path so MECH/solve.out is discoverable
+        if owns_wb and not wbpj_hint and hasattr(bridge, "save_project"):
+            managed_wbpj = os.path.join(out_dir_abs, f"{case_id}.wbpj")
+            try:
+                sv = bridge.save_project(wbpj_path=managed_wbpj, overwrite=True)
+                wbpj_hint = str((sv or {}).get("wbpj_path") or managed_wbpj)
+                plan["wbpj_path"] = wbpj_hint
+            except Exception:
+                pass
+
         bootstrap_receipt = {
             "slot_ok": True,
             "slot": "bootstrap",
             "system_name": sys_name,
             "reused_existing_system": sys_name in existing_sys,
+            "wbpj_path": wbpj_hint or None,
             "anf_path": anf_raw or None,
             "scdoc_path": str(geom_cfg.get("scdoc_path")) if has_scdoc else None,
             "external_data": slot_receipts.get("external_data"),
         }
         slot_receipts["bootstrap"] = bootstrap_receipt
         _write_json(os.path.join(receipts_dir, "bootstrap.json"), bootstrap_receipt)
-        print(f"[PROG] bootstrap done: system={sys_name}, anf={bool(anf_raw)}, scdoc={has_scdoc}", flush=True)
+        print(f"[PROG] bootstrap done: system={sys_name}, wbpj={wbpj_hint or '<unknown>'}, anf={bool(anf_raw)}, scdoc={has_scdoc}", flush=True)
 
         if "ed_materials" in slots:
             current_slot = "ed_materials"
@@ -735,11 +784,13 @@ def execute_warpage_plan(
                     (plan.get("solver") or {}).get("solve_out_path")
                     or resolve_solve_out_path(wbpj_hint, sys_name)
                 )
-                hpc_info = (
-                    parse_hpc_license_from_solve_out(solve_out_path, min_mtime=solve_start_ts)
-                    if s_name == "solve"
-                    else {"matched": False}
-                )
+                if s_name == "solve":
+                    if not solve_out_path:
+                        hpc_info = {"matched": False, "path": None, "reason": "SOLVE_OUT_PATH_UNKNOWN"}
+                    else:
+                        hpc_info = parse_hpc_license_from_solve_out(solve_out_path, min_mtime=solve_start_ts)
+                else:
+                    hpc_info = {"matched": False}
                 hpc_hit = _is_hpc_core_limit_error(str(slot_err), req_cores) or (
                     req_cores > 4 and bool(hpc_info.get("matched"))
                 )
@@ -786,7 +837,7 @@ def execute_warpage_plan(
                         refresh_model=False,
                     )
                 else:
-                    if s_name == "solve" and hpc_info.get("matched"):
+                    if s_name == "solve":
                         setattr(slot_err, "_hpc_info", hpc_info)
                     raise
             slot_receipts[s_name] = resp.get("slot_data") or resp
@@ -830,6 +881,7 @@ def execute_warpage_plan(
                 "failure_category": "SOLVER_OR_SLOT_ERROR",
                 "failed_slot": current_slot,
                 "error": err_msg,
+                "solve_out_check": hpc_meta,
                 "remote_traceback": getattr(exec_err, "remote_traceback", ""),
                 "timestamp_utc": _utc_now_iso(),
             },

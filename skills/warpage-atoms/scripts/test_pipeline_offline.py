@@ -368,6 +368,100 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         self.assertFalse(stale["matched"])
         self.assertTrue(stale.get("stale"))
 
+    def test_pipeline_level_solve_out_autofix_10_to_8_and_stale_guard(self) -> None:
+        import time
+
+        proj_wbpj = os.path.join(self.tmpdir, "pipe_hpc.wbpj")
+        so_dir = os.path.join(self.tmpdir, "pipe_hpc_files", "dp0", "SYS-6", "MECH")
+        os.makedirs(so_dir, exist_ok=True)
+        so_file = os.path.join(so_dir, "solve.out")
+
+        class _GenericErrSolveBridge:
+            def __init__(self, out_dir: str, stale: bool = False) -> None:
+                self.out_dir = out_dir
+                self.stale = stale
+                self.solve_attempts = 0
+                self.settings_scripts: list[str] = []
+
+            def ping(self) -> dict:
+                return {"pong": True}
+
+            def inspect_project(self) -> dict:
+                return {"systems": [{"name": "SYS 6"}], "project_path": proj_wbpj, "wbpj_path": proj_wbpj}
+
+            def ed_upsert_material(self, **kw) -> dict:
+                return {"material_name": kw.get("material_name")}
+
+            def sync_and_open_mechanical(self, **kw) -> dict:
+                return {"ok": True}
+
+            def run_mech_slot(self, slot_name: str, script_code: str = "", **kw) -> dict:
+                if slot_name == "import_trace":
+                    return {"slot_data": {"slot_ok": True, "material_audit_verdict": "VERIFIED", "thermal_condition": {"active_count": 1}}}
+                if slot_name == "mesh":
+                    return {"slot_data": {"slot_ok": True, "mesh_nodes": 500, "mesh_elements": 80}}
+                if slot_name == "settings":
+                    self.settings_scripts.append(script_code)
+                    return {"slot_data": {"slot_ok": True}}
+                if slot_name == "solve":
+                    self.solve_attempts += 1
+                    if self.solve_attempts == 1:
+                        with open(so_file, "w", encoding="utf-8") as f:
+                            f.write("ANSYS LICENSE MANAGER ERROR: Not enough Ansys Mechanical APDL - HPC licenses 10/8\nwhybad= -1070\n")
+                        if self.stale:
+                            old_t = time.time() - 3600.0
+                            os.utime(so_file, (old_t, old_t))
+                        # Generic Mechanical error (contains NO 'hpc' keyword!)
+                        raise RuntimeError("An unknown error occurred during solution...")
+                    return {"slot_data": {"slot_ok": True}}
+                if slot_name == "results":
+                    nodes = [[float(x), float(y), 0.0, 15.0 - 0.3 * (x * x + y * y)] for x in range(6) for y in range(6)]
+                    with open(os.path.join(self.out_dir, "surface_nodes.json"), "w", encoding="utf-8") as sf:
+                        json.dump({"nodes": nodes}, sf)
+                    return {
+                        "slot_data": {
+                            "slot_ok": True,
+                            "surface_node_count": len(nodes),
+                            "uz_max_um": 15.0,
+                            "uz_min_um": 0.0,
+                            "uz_range_um": 15.0,
+                            "mesh_nodes": 500,
+                            "mesh_elements": 80,
+                            "thermal_condition_count": 1,
+                            "reaction_force_z_n": 0.0,
+                        }
+                    }
+                raise ValueError(slot_name)
+
+        # (a) Fresh solve.out (10/8) + generic error -> MUST autofix to 8 cores & retry once!
+        out_fresh = os.path.join(self.tmpdir, "pipe_hpc_fresh")
+        plan_f = WP.load_default_plan()
+        plan_f["system_name"] = "SYS 6"
+        plan_f["solver"]["cores"] = 10
+        plan_f["solver"]["allow_safe_core_fallback"] = True
+        plan_f["solver"]["hpc_precheck"] = False
+        br_fresh = _GenericErrSolveBridge(out_fresh, stale=False)
+        rc_fresh = WP.execute_warpage_plan(plan_f, out_fresh, mock=False, client=br_fresh)
+        self.assertEqual(rc_fresh, 0)
+        self.assertEqual(br_fresh.solve_attempts, 2)
+        with open(os.path.join(out_fresh, "autofix_note.json"), "r", encoding="utf-8") as nf:
+            note = json.load(nf)
+        self.assertEqual(note["original_cores"], 10)
+        self.assertEqual(note["fallback_cores"], 8)
+        self.assertEqual(note["avail"], 8)
+        self.assertIn("8", br_fresh.settings_scripts[-1])
+
+        # (b) Stale solve.out (mtime older than solve start) -> MUST NOT autofix!
+        out_stale = os.path.join(self.tmpdir, "pipe_hpc_stale")
+        plan_s = json.loads(json.dumps(plan_f))
+        br_stale = _GenericErrSolveBridge(out_stale, stale=True)
+        rc_stale = WP.execute_warpage_plan(plan_s, out_stale, mock=False, client=br_stale)
+        self.assertEqual(rc_stale, 4)
+        self.assertEqual(br_stale.solve_attempts, 1)
+        with open(os.path.join(out_stale, "fail_diag.json"), "r", encoding="utf-8") as df:
+            fd = json.load(df)
+        self.assertTrue((fd.get("solve_out_check") or {}).get("stale"))
+
 
 if __name__ == "__main__":
     unittest.main()
