@@ -253,6 +253,10 @@ def execute_warpage_plan(
     host: str = "127.0.0.1",
     port: int = 18080,
     client: Optional[Any] = None,
+    auto: bool = True,
+    pause_wait_fn: Optional[Any] = None,
+    manage_wb: bool = False,
+    bridge_wbjn: Optional[str] = None,
 ) -> int:
     out_dir_abs = os.path.abspath(out_dir)
     result_json_path = os.path.join(out_dir_abs, "result.json")
@@ -271,6 +275,32 @@ def execute_warpage_plan(
         for e in errors:
             print(f"[FAIL] {e}", file=sys.stderr)
         return EXIT_CONTRACT_ERROR
+
+    channel = str((plan.get("solve") or {}).get("channel") or "bridge").strip().lower()
+    if channel == "ws" and not mock:
+        print(
+            "[FAIL] NOT_IMPLEMENTED: --channel ws is reserved for future non-blocking WS injection; "
+            "use --channel bridge (synchronous SendCommand verified stable on 2020 R2).",
+            file=sys.stderr,
+        )
+        return EXIT_CONTRACT_ERROR
+
+    lifecycle_mode = str((plan.get("lifecycle") or {}).get("mode") or "bridge").strip().lower()
+    interact_cfg: Dict[str, str] = dict(plan.get("interact") or {})
+    buddy_pause_slots = {"ed_materials", "solve", "results"} if lifecycle_mode == "buddy" else set()
+    geom_cfg_pre = plan.get("geometry") or {}
+    mandatory_geom_pause = bool(geom_cfg_pre.get("pause_geometry", False) or lifecycle_mode == "buddy")
+
+    def _maybe_pause(slot_label: str, mandatory: bool = False) -> None:
+        want_pause = mandatory or (not auto) or (slot_label in buddy_pause_slots) or (interact_cfg.get(slot_label) == "pause")
+        if want_pause:
+            wait_for_slot_continue(
+                out_dir_abs,
+                slot_label,
+                auto=False if want_pause else auto,
+                mandatory=mandatory,
+                wait_fn=pause_wait_fn,
+            )
 
     os.makedirs(out_dir_abs, exist_ok=True)
     receipts_dir = os.path.join(out_dir_abs, "slot_receipts")
@@ -300,8 +330,16 @@ def execute_warpage_plan(
 
     if mock:
         nodes = _generate_mock_point_cloud(plan)
+        if mandatory_geom_pause:
+            _maybe_pause("geometry", mandatory=True)
         for s in slots:
-            _write_json(os.path.join(receipts_dir, f"{s}.json"), {"slot_ok": True, "slot": s, "mock": True})
+            rec: Dict[str, Any] = {"slot_ok": True, "slot": s, "mock": True}
+            if s == "import_trace" and geom_cfg_pre.get("anf_path"):
+                rec["anf_staged"] = str(geom_cfg_pre["anf_path"])
+            if s == "import_trace" and geom_cfg_pre.get("scdoc_path"):
+                rec["scdoc_source"] = str(geom_cfg_pre["scdoc_path"])
+            _write_json(os.path.join(receipts_dir, f"{s}.json"), rec)
+            _maybe_pause(s)
         _write_json(
             surface_nodes_path,
             {
@@ -394,11 +432,34 @@ def execute_warpage_plan(
         _write_json(result_json_path, result_payload)
         return EXIT_OK if overall_status == "PASS" else EXIT_MODEL_AUDIT_FAIL
 
-    # Real Ansys 2020 R2 Bridge Execution
-    bridge = client if client is not None else Ansys2020BridgeClient(host=host, port=port, timeout=1200.0)
+    # Real Ansys 2020 R2 Bridge Execution (optionally self-managed WB lifecycle)
+    wb_proc_record: Optional[Dict[str, Any]] = None
+    owns_wb = False
+    bridge = client
+    if bridge is None and (manage_wb or lifecycle_mode in ("scratch", "buddy")):
+        import wb_lifecycle as WBL
+        default_wbjn = os.path.join(REPO_ROOT, "ansys_bridge", "bridge_server.wbjn")
+        wbjn_path = bridge_wbjn or default_wbjn
+        wb_info = WBL.launch_managed_wb(run_dir=out_dir_abs, bridge_wbjn=wbjn_path, port=port, mock=False)
+        port = int(wb_info["port"])
+        wb_proc_record = wb_info.get("process_record")
+        owns_wb = True
+        bridge = Ansys2020BridgeClient(host=host, port=port, timeout=1200.0)
+        for _ in range(120):
+            try:
+                bridge.ping()
+                break
+            except Exception:
+                time.sleep(1.0)
+    elif bridge is None:
+        bridge = Ansys2020BridgeClient(host=host, port=port, timeout=1200.0)
+
     try:
         bridge.ping()
     except Exception as conn_err:
+        if owns_wb and wb_proc_record is not None:
+            import wb_lifecycle as WBL
+            WBL.graceful_close_wb(bridge, proc_record=wb_proc_record, save_before_close=False, kill_own_tree=True)
         _write_json(
             os.path.join(out_dir_abs, "fail_diag.json"),
             {"failure_category": "BRIDGE_UNREACHABLE", "error": str(conn_err), "host": host, "port": port},
@@ -417,16 +478,34 @@ def execute_warpage_plan(
             plan["system_name"] = sys_name
 
             geom_cfg = plan.get("geometry") or {}
+            anf_raw = str(geom_cfg.get("anf_path") or "").strip()
+            if anf_raw:
+                if not os.path.isfile(anf_raw):
+                    raise FileNotFoundError(f"ANF file not found: {anf_raw}")
+                staged_dir = os.path.join(out_dir_abs, "staged_inputs")
+                os.makedirs(staged_dir, exist_ok=True)
+                staged_anf = os.path.join(staged_dir, os.path.basename(anf_raw))
+                shutil.copy2(anf_raw, staged_anf)
+                ed_disp = f"ED_{os.path.splitext(os.path.basename(anf_raw))[0]}"
+                ed_res = bridge.create_external_data(ed_disp, staged_anf)
+                bridge.transfer_external_data_to_setup(str(ed_res["system_name"]), sys_name, target_component="Setup")
+                slot_receipts["external_data"] = {"source_system": ed_res["system_name"], "staged_anf": staged_anf}
+
             if geom_cfg.get("source") == "geometry_file" and geom_cfg.get("scdoc_path"):
                 staged_dir = os.path.join(out_dir_abs, "staged_inputs")
                 os.makedirs(staged_dir, exist_ok=True)
                 src_geom = str(geom_cfg["scdoc_path"])
+                if not os.path.isfile(src_geom):
+                    raise FileNotFoundError(f"SCDOC file not found: {src_geom}")
                 staged_geom = os.path.join(staged_dir, os.path.basename(src_geom))
                 shutil.copy2(src_geom, staged_geom)
                 bridge.import_geometry_file(staged_geom, system_name=sys_name)
             else:
                 p_args = dict(geom_cfg.get("parametric_params") or {})
                 bridge.build_parametric_sip_1q(system_name=sys_name, **p_args)
+
+            if mandatory_geom_pause:
+                _maybe_pause("geometry", mandatory=True)
 
         if "ed_materials" in slots:
             current_slot = "ed_materials"
@@ -438,10 +517,13 @@ def execute_warpage_plan(
             ed_receipt = {"slot_ok": True, "slot": "ed_materials", "materials_synced": len(ed_snaps), "sync": sync_res}
             slot_receipts["ed_materials"] = ed_receipt
             _write_json(os.path.join(receipts_dir, "ed_materials.json"), ed_receipt)
+            _maybe_pause("ed_materials")
 
         mech_slots = [s for s in slots if s in SB.VALID_MECH_SLOTS]
         for s_name in mech_slots:
             current_slot = s_name
+            if s_name == "solve" and channel == "ws":
+                raise NotImplementedError("WS injection channel is reserved and not yet implemented; use --channel bridge.")
             slot_out_path = os.path.join(receipts_dir, f"{s_name}.json")
             script_code = SB.bundle_mech_slot(
                 slot_name=s_name,
@@ -502,6 +584,7 @@ def execute_warpage_plan(
                 else:
                     raise
             slot_receipts[s_name] = resp.get("slot_data") or resp
+            _maybe_pause(s_name)
 
     except Exception as exec_err:
         err_msg = str(exec_err)
@@ -529,8 +612,13 @@ def execute_warpage_plan(
                 "timestamp_utc": _utc_now_iso(),
             },
         )
+        write_ai_context(out_dir_abs, current_slot, err_msg)
         print(f"[FAIL] Slot '{current_slot}' failed: {err_msg}", file=sys.stderr)
         return EXIT_SOLVER_FAIL
+    finally:
+        if owns_wb and wb_proc_record is not None:
+            import wb_lifecycle as WBL
+            WBL.graceful_close_wb(bridge, proc_record=wb_proc_record, save_before_close=True, kill_own_tree=True)
 
     # Post-solve fail-closed verification & metrics assembly
     it_data = slot_receipts.get("import_trace") or {}
@@ -745,7 +833,8 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
     parser.add_argument("--no-auto", dest="auto", action="store_false", help="Pause at interactive slots using waiting_<slot>.flag.")
     parser.add_argument("--autofix", choices=["off", "on"], default="off", help="Allow 1 safe retry (4-core fallback) on HPC license limit.")
     parser.add_argument("--allow-safe-core-fallback", action="store_true", help="Alias for --autofix on.")
-    parser.add_argument("--channel", choices=["bridge", "ws"], default="bridge", help="Mechanical command channel (bridge default; ws reserved).")
+    parser.add_argument("--channel", choices=["bridge", "ws"], default="bridge", help="Mechanical command channel (bridge default; ws fails closed as NOT_IMPLEMENTED).")
+    parser.add_argument("--manage-wb", action="store_true", help="Launch and gracefully close a dedicated Workbench bridge process.")
     parser.add_argument("--dd-scope", choices=["bottom", "top", "all"], default=None, help="Override measurement surface / diagnostic scope.")
     parser.add_argument("--unit", choices=["um", "mm"], default="um", help="Display unit (internal contract always stores um).")
     parser.add_argument("--mesh-element-size", type=float, default=None, help="Override mesh element size (mm).")
@@ -770,9 +859,17 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
     if args.materials_spec:
         apply_materials_spec(raw_plan, args.materials_spec)
     if args.anf:
-        raw_plan.setdefault("geometry", {})["anf_path"] = args.anf
+        if not os.path.isfile(args.anf):
+            sys.stderr.write(f"[FAIL] --anf file not found: {args.anf}\n")
+            return EXIT_CONTRACT_ERROR
+        raw_plan.setdefault("geometry", {})["anf_path"] = os.path.abspath(args.anf)
     if args.scdoc:
-        raw_plan.setdefault("geometry", {})["geometry_file"] = args.scdoc
+        if not os.path.isfile(args.scdoc):
+            sys.stderr.write(f"[FAIL] --scdoc file not found: {args.scdoc}\n")
+            return EXIT_CONTRACT_ERROR
+        g_cfg = raw_plan.setdefault("geometry", {})
+        g_cfg["source"] = "geometry_file"
+        g_cfg["scdoc_path"] = os.path.abspath(args.scdoc)
     if args.mesh_element_size is not None:
         raw_plan.setdefault("mesh", {})["element_size_mm"] = float(args.mesh_element_size)
     if args.mesh_element_order is not None:
@@ -803,6 +900,8 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
         allow_safe_core_fallback=allow_fb,
         host=args.host,
         port=resolved_port,
+        auto=bool(args.auto),
+        manage_wb=bool(args.manage_wb),
     )
 
 

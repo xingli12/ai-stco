@@ -82,4 +82,6 @@ exited 0 (40s)
 
 ## 4. 已知待后续接入项
 - `calib_direct.py` 的实桥 CLI 已接好 `ed_set_cte` / `ed_snapshot` / `ed_refresh` / `save`，但其 `solve_fn` 实桥分支仍需在绑定真实 `.anf` / `.scdoc` 几何与 `plan` 后对接 `warpage_pipeline.execute_warpage_plan`（当前 `--mock` 路径已完全打通）。
+- `warpage-study` 的 `phases.py`（已补 `check-evidence` / `check-materials` 轻量 CLI）、`coupling.py`、`refresh.py`、`scaffold.py` 目前为库级原语，尚未接入统一 `phases run --phase 1|2|3` 编排入口与主报告；三阶段实际编排当前走 `orchestrator.py` + `direct_build.py` + `calib_direct.py`。
+- `--channel ws` 当前为**显式 fail-closed 拒止（`NOT_IMPLEMENTED`）**，保留同步 `bridge` 通道为主；将来大网格复现 `SendCommand` 死锁时再接入 `ws_channel.py`。
 - 真实 `.anf` 与 `material-cte-e-calc` / `measured-warpage-extract` 按计划后续按需接入。

@@ -147,6 +147,38 @@ def _self_test() -> int:
     return 0
 
 
+def main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+
+    raw = argv if argv is not None else sys.argv[1:]
+    if "--self-test" in raw or "self-test" in raw:
+        return _self_test()
+
+    parser = argparse.ArgumentParser(description="warpage-study phases helpers CLI (check-evidence / check-materials).")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_ev = sub.add_parser("check-evidence")
+    p_ev.add_argument("--source", required=True)
+    p_ev.add_argument("--measured-um", type=float, default=None)
+
+    p_ma = sub.add_parser("check-materials")
+    p_ma.add_argument("--profile", required=True, help="Path to 01_specs/profile.json")
+
+    args = parser.parse_args(raw)
+    if args.cmd == "check-evidence":
+        ok, msg = evidence_check(args.source, args.measured_um)
+        out = {"ok": ok, "status": msg}
+    elif args.cmd == "check-materials":
+        with open(args.profile, "r", encoding="utf-8") as f:
+            prof = json.load(f)
+        ok, errs = material_audit(prof.get("materials") or [], prof.get("body_map") or {})
+        out = {"ok": ok, "errors": errs}
+    else:
+        raise ValueError(args.cmd)
+
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if out["ok"] else 2
+
+
 if __name__ == "__main__":
-    if "--self-test" in sys.argv:
-        sys.exit(_self_test())
+    sys.exit(main())

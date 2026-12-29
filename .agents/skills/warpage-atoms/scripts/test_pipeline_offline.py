@@ -211,6 +211,59 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         self.assertEqual(b_hpc2.solve_attempts, 2)
         self.assertTrue(os.path.isfile(os.path.join(out_retry, "autofix_note.json")))
 
+    def test_wiring_scdoc_anf_pause_and_ws_fail_closed(self) -> None:
+        # 1. --channel ws MUST fail closed (exit 2) on non-mock execution
+        plan_ws = WP.load_default_plan()
+        plan_ws.setdefault("solve", {})["channel"] = "ws"
+        rc_ws = WP.execute_warpage_plan(plan_ws, os.path.join(self.tmpdir, "ws_fail"), mock=False)
+        self.assertEqual(rc_ws, 2)
+
+        # 2. --scdoc and --anf missing files fail closed (exit 2)
+        rc_miss = WP.run_pipeline_cli(["--out-dir", os.path.join(self.tmpdir, "miss_sc"), "--scdoc", "no_such.scdoc", "--mock"])
+        self.assertEqual(rc_miss, 2)
+        rc_miss_anf = WP.run_pipeline_cli(["--out-dir", os.path.join(self.tmpdir, "miss_anf"), "--anf", "no_such.anf", "--mock"])
+        self.assertEqual(rc_miss_anf, 2)
+
+        # 3. Valid --scdoc & --anf in mock record staged paths cleanly
+        anf_p = os.path.join(self.tmpdir, "trace.anf")
+        scdoc_p = os.path.join(self.tmpdir, "pkg.scdoc")
+        for fp in (anf_p, scdoc_p):
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write("MOCK")
+        out_in = os.path.join(self.tmpdir, "run_inputs")
+        rc_in = WP.run_pipeline_cli(["--out-dir", out_in, "--anf", anf_p, "--scdoc", scdoc_p, "--mock"])
+        self.assertEqual(rc_in, 0)
+        with open(os.path.join(out_in, "slot_receipts", "import_trace.json"), "r", encoding="utf-8") as rf:
+            it_rec = json.load(rf)
+        self.assertEqual(it_rec["anf_staged"], os.path.abspath(anf_p))
+        self.assertEqual(it_rec["scdoc_source"], os.path.abspath(scdoc_p))
+        with open(os.path.join(out_in, "request_plan.json"), "r", encoding="utf-8") as pf:
+            rp = json.load(pf)
+        self.assertEqual(rp["geometry"]["source"], "geometry_file")
+        self.assertEqual(rp["geometry"]["scdoc_path"], os.path.abspath(scdoc_p))
+
+        # 4. --no-auto / buddy pause triggers wait_for_slot_continue() and writes/clears waiting_<slot>.flag
+        paused_slots = []
+
+        def _fake_wait(wait_flag: str, cont_flag: str) -> None:
+            self.assertTrue(os.path.isfile(wait_flag))
+            paused_slots.append(os.path.basename(wait_flag))
+            with open(cont_flag, "w", encoding="utf-8") as cf:
+                cf.write("CONTINUE\n")
+
+        plan_p = WP.load_default_plan()
+        plan_p["lifecycle"] = {"mode": "buddy"}
+        rc_p = WP.execute_warpage_plan(
+            plan_p,
+            os.path.join(self.tmpdir, "run_pause"),
+            mock=True,
+            auto=True,  # mandatory geometry pause + buddy slots must STILL pause!
+            pause_wait_fn=_fake_wait,
+        )
+        self.assertEqual(rc_p, 0)
+        self.assertIn("waiting_geometry.flag", paused_slots)
+        self.assertIn("waiting_solve.flag", paused_slots)
+
 
 if __name__ == "__main__":
     unittest.main()
