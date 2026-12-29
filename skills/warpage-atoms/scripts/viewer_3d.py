@@ -408,6 +408,19 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="ctrl-group" id="explodeGroup">
+    <div class="ctrl-title">
+      <span>爆炸图展开 (Exploded View)</span>
+      <span id="explodeLabel" style="color:#0284c7;font-family:Consolas,monospace;">0%</span>
+    </div>
+    <input type="range" id="explodeSlider" min="0" max="200" step="1" value="0" />
+    <div class="btn-row" style="margin-top:5px;">
+      <button onclick="setExplode(0)">合体 0%</button>
+      <button onclick="setExplode(60)">爆炸 60%</button>
+      <button onclick="setExplode(120)">展开 120%</button>
+    </div>
+  </div>
+
   <div class="ctrl-group">
     <div class="ctrl-title"><span>显示范围与对称 (Scope & Symmetry)</span></div>
     <select id="scopeSelect" onchange="rebuildBuffers()">
@@ -490,10 +503,11 @@ const VS_SRC = `
   uniform mat4 uMVP;
   uniform mat4 uModel;
   uniform float uScale;
+  uniform float uExplodeZ;
   varying float vUz;
   varying vec3 vNormal;
   void main() {
-    vec3 p = aPos + aDispMm * uScale;
+    vec3 p = aPos + aDispMm * uScale + vec3(0.0, 0.0, uExplodeZ);
     gl_Position = uMVP * vec4(p, 1.0);
     vUz = aUzUm;
     vNormal = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aNormal;
@@ -582,6 +596,7 @@ const loc = {
   uMVP: gl.getUniformLocation(prog, "uMVP"),
   uModel: gl.getUniformLocation(prog, "uModel"),
   uScale: gl.getUniformLocation(prog, "uScale"),
+  uExplodeZ: gl.getUniformLocation(prog, "uExplodeZ"),
   uMinUz: gl.getUniformLocation(prog, "uMinUz"),
   uMaxUz: gl.getUniformLocation(prog, "uMaxUz"),
   uAlpha: gl.getUniformLocation(prog, "uAlpha"),
@@ -590,6 +605,8 @@ const loc = {
 };
 
 let bodyVisible = (MESH_DATA.bodies || ["Substrate", "Die", "EMC"]).map(() => true);
+let bodyExplodeOffsetZ = (MESH_DATA.bodies || ["Substrate", "Die", "EMC"]).map(() => 0.0);
+let bodyCenteredRank = (MESH_DATA.bodies || ["Substrate", "Die", "EMC"]).map(() => 0.0);
 let drawGroups = []; // {isEmc, triBuf, wireBuf, triCount, wireCount}
 let originAxesBuf = null;
 let activeProbeNodes = []; // [{x, y, z, dx, dy, dz, uz, id, body}]
@@ -606,6 +623,7 @@ let cam = {
   panY: 0.0
 };
 let deformScale = 35.0;
+let explodePct = 0.0;
 
 function initUI() {
   document.getElementById("caseTitle").textContent = `${META_DATA.case_id || "Warpage"} — DDZ`;
@@ -638,6 +656,53 @@ function initUI() {
 
   const slider = document.getElementById("scaleSlider");
   slider.oninput = () => { setScale(Number(slider.value)); };
+
+  const exSlider = document.getElementById("explodeSlider");
+  if (exSlider) {
+    exSlider.oninput = () => { setExplode(Number(exSlider.value)); };
+  }
+}
+
+function computeBodyExplodeRanks() {
+  const bodies = MESH_DATA.bodies || [];
+  const zSum = bodies.map(() => 0.0);
+  const zCnt = bodies.map(() => 0);
+  for (let i = 0; i < activeProbeNodes.length; i++) {
+    const n = activeProbeNodes[i];
+    if (n.bIdx >= 0 && n.bIdx < bodies.length) {
+      zSum[n.bIdx] += n.z;
+      zCnt[n.bIdx] += 1;
+    }
+  }
+  const order = bodies.map((nm, idx) => ({
+    idx,
+    name: String(nm || "").toUpperCase(),
+    meanZ: zCnt[idx] > 0 ? (zSum[idx] / zCnt[idx]) : idx
+  })).sort((a, b) => a.meanZ - b.meanZ);
+
+  bodyCenteredRank = bodies.map(() => 0.0);
+  const nActive = order.length;
+  for (let r = 0; r < nActive; r++) {
+    bodyCenteredRank[order[r].idx] = r - 0.5 * (nActive - 1);
+  }
+  updateExplodeOffsets();
+}
+
+function updateExplodeOffsets() {
+  const scope = document.getElementById("scopeSelect").value;
+  const effPct = (scope === "measure") ? 0.0 : explodePct;
+  const stepMm = Math.max(bboxRadius * 0.36, 1.2) * (effPct / 100.0);
+  bodyExplodeOffsetZ = bodyCenteredRank.map(rk => rk * stepMm);
+}
+
+function setExplode(pct) {
+  explodePct = Math.max(0, Math.min(200, Number(pct)));
+  const sl = document.getElementById("explodeSlider");
+  if (sl) sl.value = explodePct;
+  const lbl = document.getElementById("explodeLabel");
+  if (lbl) lbl.textContent = `${Math.round(explodePct)}%`;
+  updateExplodeOffsets();
+  requestRender();
 }
 
 function updateLegend() {
@@ -791,6 +856,7 @@ function rebuildBuffers() {
   });
 
   updateLegend();
+  computeBodyExplodeRanks();
   requestRender();
 }
 
@@ -943,6 +1009,7 @@ function render() {
   for (const g of drawGroups) {
     if (!bodyVisible[g.bodyIdx]) continue;
     if (xray && g.isEmc) continue;
+    gl.uniform1f(loc.uExplodeZ, bodyExplodeOffsetZ[g.bodyIdx] || 0.0);
     bindAttribs(g.triBuf);
     gl.uniform1i(loc.uIsWire, 0);
     gl.uniform1f(loc.uAlpha, 1.0);
@@ -961,6 +1028,7 @@ function render() {
     gl.depthMask(false);
     for (const g of drawGroups) {
       if (!bodyVisible[g.bodyIdx] || !g.isEmc) continue;
+      gl.uniform1f(loc.uExplodeZ, bodyExplodeOffsetZ[g.bodyIdx] || 0.0);
       bindAttribs(g.triBuf);
       gl.uniform1i(loc.uIsWire, 0);
       gl.uniform1f(loc.uAlpha, 0.26);
@@ -974,6 +1042,7 @@ function render() {
   if (showAxes && originAxesBuf) {
     bindAttribs(originAxesBuf);
     gl.uniform1f(loc.uScale, 0.0);
+    gl.uniform1f(loc.uExplodeZ, 0.0);
     gl.uniform1i(loc.uIsWire, 2); gl.drawArrays(gl.LINES, 0, 2);
     gl.uniform1i(loc.uIsWire, 3); gl.drawArrays(gl.LINES, 2, 2);
     gl.uniform1i(loc.uIsWire, 4); gl.drawArrays(gl.LINES, 4, 2);
@@ -988,9 +1057,10 @@ function render() {
 }
 
 function projectNodeToScreen(n, w, h) {
+  const ez = bodyExplodeOffsetZ[n.bIdx] || 0.0;
   const px = n.x + n.dx * deformScale;
   const py = n.y + n.dy * deformScale;
-  const pz = n.z + n.dz * deformScale;
+  const pz = n.z + n.dz * deformScale + ez;
   const cx = currentMVP[0]*px + currentMVP[4]*py + currentMVP[8]*pz + currentMVP[12];
   const cy = currentMVP[1]*px + currentMVP[5]*py + currentMVP[9]*pz + currentMVP[13];
   const cw = currentMVP[3]*px + currentMVP[7]*py + currentMVP[11]*pz + currentMVP[15];
@@ -1183,9 +1253,11 @@ function updateHoverProbe(mx, my) {
 
   for (let i = 0; i < activeProbeNodes.length; i++) {
     const n = activeProbeNodes[i];
+    if (!bodyVisible[n.bIdx]) continue;
+    const ez = bodyExplodeOffsetZ[n.bIdx] || 0.0;
     const px = n.x + n.dx * deformScale;
     const py = n.y + n.dy * deformScale;
-    const pz = n.z + n.dz * deformScale;
+    const pz = n.z + n.dz * deformScale + ez;
     const cx = currentMVP[0]*px + currentMVP[4]*py + currentMVP[8]*pz + currentMVP[12];
     const cy = currentMVP[1]*px + currentMVP[5]*py + currentMVP[9]*pz + currentMVP[13];
     const cw = currentMVP[3]*px + currentMVP[7]*py + currentMVP[11]*pz + currentMVP[15];
