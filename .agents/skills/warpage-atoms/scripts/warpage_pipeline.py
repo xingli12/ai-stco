@@ -328,7 +328,14 @@ def validate_and_normalize_plan(
     if msurf not in ("bottom", "top"):
         errors.append(f"metrology.measure_surface must be 'bottom' or 'top', got '{msurf}'.")
 
-    body_map = mats.get("body_map") or {}
+    body_map: Dict[str, str] = {}
+    for mk in ("layer_materials", "body_materials", "body_map"):
+        sub_m = mats.get(mk)
+        if isinstance(sub_m, dict):
+            for bk, mv in sub_m.items():
+                body_map[str(bk)] = str(mv)
+    if body_map:
+        mats["body_map"] = body_map
     if "import_trace" in slots and not body_map:
         errors.append("materials.body_map cannot be empty when running 'import_trace' slot.")
 
@@ -602,6 +609,7 @@ def execute_warpage_plan(
         return EXIT_OK if overall_status == "PASS" else EXIT_MODEL_AUDIT_FAIL
 
     # Real Ansys 2020 R2 Bridge Execution (optionally self-managed WB lifecycle)
+    solve_timeout_sec = float((plan.get("solver") or {}).get("solve_timeout_sec", 1200.0))
     wb_proc_record: Optional[Dict[str, Any]] = None
     owns_wb = False
     bridge = client
@@ -613,7 +621,7 @@ def execute_warpage_plan(
         port = int(wb_info["port"])
         wb_proc_record = wb_info.get("process_record")
         owns_wb = True
-        bridge = Ansys2020BridgeClient(host=host, port=port, timeout=1200.0)
+        bridge = Ansys2020BridgeClient(host=host, port=port, timeout=solve_timeout_sec)
         for _ in range(120):
             try:
                 bridge.ping()
@@ -621,7 +629,7 @@ def execute_warpage_plan(
             except Exception:
                 time.sleep(1.0)
     elif bridge is None:
-        bridge = Ansys2020BridgeClient(host=host, port=port, timeout=1200.0)
+        bridge = Ansys2020BridgeClient(host=host, port=port, timeout=solve_timeout_sec)
 
     try:
         bridge.ping()
@@ -905,6 +913,24 @@ def execute_warpage_plan(
     # Post-solve fail-closed verification & metrics assembly
     it_data = slot_receipts.get("import_trace") or {}
     res_data = slot_receipts.get("results") or {}
+
+    # Fail-closed P0-1: if --anf was requested, trace_status MUST be IMPORTED (never silent PASS)
+    if anf_raw and "import_trace" in slots and str(it_data.get("trace_status") or "") != "IMPORTED":
+        _write_json(
+            os.path.join(out_dir_abs, "fail_diag.json"),
+            {
+                "failure_category": "TRACE_NOT_IMPORTED",
+                "error": f"ANF '{anf_raw}' was requested, but import_trace returned trace_status='{it_data.get('trace_status')}'.",
+                "external_data": slot_receipts.get("external_data"),
+                "trace_candidates": it_data.get("trace_candidates") or [],
+                "timestamp_utc": _utc_now_iso(),
+            },
+        )
+        print(
+            f"[FAIL:TRACE_NOT_IMPORTED] --anf requested but trace_status={it_data.get('trace_status')}",
+            file=sys.stderr,
+        )
+        return EXIT_MODEL_AUDIT_FAIL
 
     mat_verdict = it_data.get("material_audit_verdict", "NOT_READ_BACK") if "import_trace" in slots else "VERIFIED"
     mat_status = M.audit_material_status(mat_verdict)

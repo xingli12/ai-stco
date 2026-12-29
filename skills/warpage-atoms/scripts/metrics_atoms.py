@@ -146,6 +146,39 @@ def best_fit_plane_rms_um(nodes: Sequence[Sequence[float]]) -> Tuple[float, floa
     return max(residuals) - min(residuals), rms
 
 
+def select_largest_coplanar_face(
+    faces: Sequence[Dict[str, Any]],
+    measure_surface: str = "bottom",
+) -> Dict[str, Any]:
+    """
+    Pure-Python reference implementation of single-measurement-surface selection:
+    Given faces=[{'id': ..., 'z_min': ..., 'z_max': ..., 'area_mm2': ..., 'nodes': [...]}],
+    finds coplanar faces at global min-Z (bottom) or max-Z (top) and picks ONLY the
+    single largest-area face (e.g. ~44 mm^2 inner window, excluding ~4.8 mm^2 outer rim).
+    """
+    if not faces:
+        raise ValueError("Cannot select measurement face from empty face list.")
+    z_mins = [float(f["z_min"]) for f in faces]
+    z_maxs = [float(f["z_max"]) for f in faces]
+    gz_min, gz_max = min(z_mins), max(z_maxs)
+    span_z = max(abs(gz_max - gz_min), 1e-9)
+    tol = 1e-3 * span_z
+    target_z = gz_max if str(measure_surface).lower() == "top" else gz_min
+    coplanar = [
+        f for f in faces
+        if abs(float(f["z_min"]) - target_z) <= tol and abs(float(f["z_max"]) - target_z) <= tol
+    ]
+    if not coplanar:
+        raise ValueError(f"No coplanar faces found for measure_surface={measure_surface}.")
+    best = max(coplanar, key=lambda f: float(f.get("area_mm2", 0.0)))
+    return {
+        "selected_face_id": best["id"],
+        "selected_face_area_mm2": float(best.get("area_mm2", 0.0)),
+        "excluded_coplanar_ids": [f["id"] for f in coplanar if f["id"] != best["id"]],
+        "face": best,
+    }
+
+
 def compute_surface_metrics(
     nodes: Sequence[Sequence[float]],
     quarter_symmetry: bool = True,

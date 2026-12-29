@@ -28,11 +28,13 @@ def _run_slot(cfg):
     else:
         analysis.AnalysisSettings.WeakSprings = WeakSpringsType.ProgramControlled
 
-    # 2. Idempotent 1/4 frictionless symmetry supports
+    # 2. Idempotent 1/4 symmetry supports (default Symmetric via AddSymmetry, fallback Frictionless with receipt)
     quarter_sym = bool(geom.get("quarter_symmetry", True))
+    sym_type_req = str(bnd.get("symmetry_type", "Symmetric")).strip()
     sym_applied = []
+    sym_fallback_reasons = []
     for ch in list(analysis.Children):
-        if str(ch.Name) in ("AI_Frictionless_SymX", "AI_Frictionless_SymY"):
+        if str(ch.Name) in ("AI_Frictionless_SymX", "AI_Frictionless_SymY", "AI_Symmetry_SymX", "AI_Symmetry_SymY"):
             ch.Delete()
 
     if quarter_sym:
@@ -41,70 +43,96 @@ def _run_slot(cfg):
             ns_obj = _find_named_selection(ns_name)
             loc = ns_obj
             if loc is None:
-                # Auto-detect symmetry faces at min X=0 or min Y=0
+                # Auto-detect symmetry faces at min X or min Y using 2020 R2 safe _face_bounds_and_area
                 bodies = _iter_active_solid_bodies()
                 f_ids = []
                 coords = []
+                tried_attrs = []
                 for (_, b) in bodies:
                     for f in b.GetGeoBody().Faces:
-                        cmin = None
-                        cmax = None
-                        # Ansys 2020 R2 GeoFaceWrapper has no .BoundingBox; prefer .Vertices, fallback .Centroid/.BoundingBox
-                        if hasattr(f, "Vertices") and f.Vertices:
-                            vals = []
-                            for v in f.Vertices:
-                                if axis_idx == 0:
-                                    vals.append(float(v.X))
-                                elif axis_idx == 1:
-                                    vals.append(float(v.Y))
-                                else:
-                                    vals.append(float(v.Z))
-                            if vals:
-                                cmin = min(vals)
-                                cmax = max(vals)
-                        if cmin is None and hasattr(f, "BoundingBox"):
-                            bb = f.BoundingBox
-                            cmin = float(bb[axis_idx])
-                            cmax = float(bb[axis_idx + 3])
-                        if cmin is None and hasattr(f, "Centroid"):
-                            cen = f.Centroid
-                            cmin = float(cen[axis_idx])
-                            cmax = cmin
-                        if cmin is not None and cmax is not None:
-                            coords.append((f.Id, cmin, cmax))
+                        xmin, ymin, zmin, xmax, ymax, zmax, _area, tried = _face_bounds_and_area(f)
+                        tried_attrs = tried
+                        if xmin is None:
+                            continue
+                        cmin = xmin if axis_idx == 0 else ymin
+                        cmax = xmax if axis_idx == 0 else ymax
+                        coords.append((f.Id, cmin, cmax))
                 if coords:
                     amin = min(c[1] for c in coords)
                     amax = max(c[2] for c in coords)
                     tol = max(1e-4 * abs(amax - amin), 1e-7)
                     f_ids = [c[0] for c in coords if abs(c[1] - amin) <= tol and abs(c[2] - amin) <= tol]
                 if not f_ids:
-                    raise RuntimeError("Missing Named Selection '%s' and auto-symmetry face detection empty." % ns_name)
+                    raise RuntimeError(
+                        "Missing Named Selection '%s' and auto-symmetry face detection empty (tried_attrs=%s)."
+                        % (ns_name, str(tried_attrs))
+                    )
                 sel = ExtAPI.SelectionManager.CreateSelectionInfo(SelectionTypeEnum.GeometryEntities)
                 sel.Ids = f_ids
                 loc = sel
-            fs = analysis.AddFrictionlessSupport()
-            fs.Name = "AI_Frictionless_" + tag
-            fs.Location = loc
-            sym_applied.append(fs.Name)
 
-    # 3. Optional Imported Trace triggering (scan both Model.Children and analysis.Children)
-    trace_status = "SKIPPED_NO_TRACE"
-    trace_candidates = list(Model.Children) + list(analysis.Children)
-    for child in trace_candidates:
-        tname = str(child.GetType().Name)
-        cname = str(getattr(child, "Name", ""))
-        if ("Imported" in tname) or ("Imported" in cname) or ("ExternalData" in tname):
-            if hasattr(child, "ImportLoad"):
+            applied_sym = False
+            if sym_type_req.lower() == "symmetric":
                 try:
-                    child.ImportLoad()
-                    trace_status = "IMPORTED"
-                except Exception as ex:
-                    trace_status = "TRACE_IMPORT_ERROR:" + str(ex)
-            elif trace_status == "SKIPPED_NO_TRACE":
-                trace_status = "FOUND_NO_IMPORTLOAD:" + tname
+                    sym_folder = getattr(Model, "Symmetry", None)
+                    if sym_folder is None and hasattr(Model, "AddSymmetry"):
+                        sym_folder = Model.AddSymmetry()
+                    if sym_folder is not None and hasattr(sym_folder, "AddSymmetryRegion"):
+                        sr = sym_folder.AddSymmetryRegion()
+                        sr.Name = "AI_Symmetry_" + tag
+                        sr.Location = loc
+                        if hasattr(sr, "SymmetryNormal"):
+                            sr.SymmetryNormal = SymmetryNormalType.XAxis if axis_idx == 0 else SymmetryNormalType.YAxis
+                        sym_applied.append(sr.Name)
+                        applied_sym = True
+                except Exception as sym_ex:
+                    sym_fallback_reasons.append(tag + ":" + str(sym_ex))
+            if not applied_sym:
+                if sym_type_req.lower() == "symmetric" and not sym_fallback_reasons:
+                    sym_fallback_reasons.append(tag + ":AddSymmetryRegion_unavailable_fallback_Frictionless")
+                fs = analysis.AddFrictionlessSupport()
+                fs.Name = "AI_Frictionless_" + tag
+                fs.Location = loc
+                sym_applied.append(fs.Name)
 
-    # 4. Body material assignment & strict 4-state readback audit
-    body_map = mats.get("body_map") or {}
+    # 3. Recursive Imported Trace scan across Model / Geometry / Analysis subtrees
+    trace_status = "SKIPPED_NO_TRACE"
+    trace_candidates_found = []
+
+    def _walk_tree(node, depth):
+        if depth > 6 or node is None:
+            return
+        kids = []
+        try:
+            kids = list(getattr(node, "Children", []) or [])
+        except Exception:
+            kids = []
+        for ch in kids:
+            tname = str(ch.GetType().Name)
+            cname = str(getattr(ch, "Name", ""))
+            if ("Imported" in tname) or ("Imported" in cname) or ("ExternalData" in tname) or ("Trace" in tname):
+                trace_candidates_found.append({"name": cname, "type": tname, "has_import_load": hasattr(ch, "ImportLoad")})
+                if hasattr(ch, "ImportLoad"):
+                    try:
+                        ch.ImportLoad()
+                        trace_status_box[0] = "IMPORTED"
+                    except Exception as ex:
+                        trace_status_box[0] = "TRACE_IMPORT_ERROR:" + str(ex)
+                elif trace_status_box[0] == "SKIPPED_NO_TRACE":
+                    trace_status_box[0] = "FOUND_NO_IMPORTLOAD:" + tname
+            _walk_tree(ch, depth + 1)
+
+    trace_status_box = [trace_status]
+    _walk_tree(Model, 0)
+    trace_status = trace_status_box[0]
+
+    # 4. Body material assignment (supports body_map + body_materials + layer_materials for 19-body packages)
+    body_map = {}
+    for src_key in ("layer_materials", "body_materials", "body_map"):
+        sub_m = mats.get(src_key)
+        if isinstance(sub_m, dict):
+            for k, v in sub_m.items():
+                body_map[str(k)] = str(v)
     active_bodies = _iter_active_solid_bodies()
     assigned_records = []
     verified_count = 0
@@ -184,8 +212,11 @@ def _run_slot(cfg):
         "slot": "import_trace",
         "tref_c": tref_c,
         "temp_c": temp_c,
+        "symmetry_type_requested": sym_type_req,
         "symmetry_supports": sym_applied,
+        "symmetry_fallback_reasons": sym_fallback_reasons,
         "trace_status": trace_status,
+        "trace_candidates": trace_candidates_found,
         "material_audit_verdict": mat_verdict,
         "material_records": assigned_records,
         "thermal_condition": {

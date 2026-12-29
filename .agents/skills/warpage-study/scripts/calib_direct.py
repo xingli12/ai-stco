@@ -868,6 +868,33 @@ def _load_warpage_pipeline_execute() -> Callable[..., int]:
         ) from ex
 
 
+def normalize_direct_cfg(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Normalize external project profile / direct_cfg aliases into canonical direct_cfg keys:
+    - Merges layer_materials / body_materials / body_map -> body_map (preserving per-leg overrides)
+    - Supports mesh.element_size_mm / mesh.element_order / solver.cores / materials_xml pass-through.
+    """
+    cfg = json.loads(json.dumps(raw_cfg or {}))
+    merged_bm: Dict[str, str] = {}
+    for k in ("layer_materials", "body_materials", "body_map"):
+        sub = cfg.get(k)
+        if isinstance(sub, dict):
+            for bk, mv in sub.items():
+                merged_bm[str(bk)] = str(mv)
+    if merged_bm:
+        cfg["body_map"] = merged_bm
+    mesh_blk = cfg.get("mesh")
+    if isinstance(mesh_blk, dict):
+        if "element_size_mm" in mesh_blk and "element_size_mm" not in cfg:
+            cfg["element_size_mm"] = float(mesh_blk["element_size_mm"])
+        if "element_order" in mesh_blk and "element_order" not in cfg:
+            cfg["element_order"] = str(mesh_blk["element_order"])
+    solver_blk = cfg.get("solver")
+    if isinstance(solver_blk, dict) and "cores" in solver_blk and "cores" not in cfg:
+        cfg["cores"] = int(solver_blk["cores"])
+    return cfg
+
+
 def build_live_solve_fn(
     client: Any,
     direct_cfg: Dict[str, Any],
@@ -883,6 +910,7 @@ def build_live_solve_fn(
     - Fails closed with status='FAIL' + reason on any error / missing file (NEVER falls back to mock)
     - Does NOT touch orchestrator.consume_budget (budget is charged once in run_direct_study).
     """
+    direct_cfg = normalize_direct_cfg(direct_cfg)
     exec_fn = pipeline_fn if pipeline_fn is not None else _load_warpage_pipeline_execute()
     sys_map: Dict[str, str] = dict(direct_cfg.get("system_map") or {})
     tref_c = float(direct_cfg.get("tref_c", 175.0))

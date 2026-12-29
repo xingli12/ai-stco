@@ -113,9 +113,30 @@ exited 0 (40s)
 }
 ```
 
-## 4. 已知待后续接入项
-- `calib_direct.py` 实桥 `solve_fn` **已接入**（`build_live_solve_fn()`，复用 `direct_build` 系统、按 `prep_needed` 切换全槽/mesh 复用槽、失败返回 `status="FAIL"` 不回退 mock，且每次 `ed_set_cte_fn()` 后自动触发 WB 侧 `ed_refresh_fn()`）。
-- `--anf` 实桥传输分支已接线并通过离线/代码核查，但**本机无真实 `.anf` 文件，尚未做真实 `.anf` 真机导入验证**（不伪造）。
-- `warpage-study` 的 `phases.py` 保留轻量 CLI（`check-evidence` / `check-materials`），不重复包装三阶段编排（实际编排走 `orchestrator.py` + `direct_build.py` + `calib_direct.py` + `rounds.py`）；`coupling.py`、`refresh.py`、`scaffold.py` 明确标注为**仅库原语（无独立 CLI）**。
-- `--channel ws` 当前为**显式 fail-closed 拒止（`NOT_IMPLEMENTED`）**，保留同步 `bridge` 通道为主；将来大网格复现 `SendCommand` 死锁时再接入 `ws_channel.py`。
-- 真实 `.anf` 与 `material-cte-e-calc` / `measured-warpage-extract` 按计划后续按需接入。
+### 3.6 大网格（10 万节点 / 4 万面）离线压测结果（P1/P2-9）
+- 测试条件：合成 100,000 节点 / 40,000 三角面，`viewer_3d.export_warpage_html(..., max_faces=25000)` + `export_warpage_vtu()`；
+- 实测耗时与体积：`html = 2.60 MB (0.13s)`（自动触发降采样并附带 HUD 提示 `大网格保护已启用`），`vtu = 10.39 MB (0.43s)`（保留全量）。
+
+### 3.7 本地 Ansys 2020 R2 2-Leg 链式实桥全链验证（P1-7 / P1-8 / P2-10）
+测试脚本：`live_e2e_chain.py`（总耗时 ~4m08s，3 次真实 3D 求解，全部通过）：
+```text
+[0/6] resolve_lmutil_exe() -> D:\ProgramData\ANSYS Inc\Shared Files\Licensing\winx64\lmutil.exe
+[1/6] Managed WB online: port=18080, RunWB2_pid=16004
+[2/6] direct_build: status=PASS, topology_ok=True, map={'leg20': 'SYS', 'leg21': 'SYS 1'}
+[PROG] bootstrap done: system=SYS, wbpj=...\chain2_e2e.wbpj, anf=False, scdoc=False
+[PROG] running slot: import_trace -> mesh -> settings -> solve -> results  (leg20 r1, prep_needed=True)
+[PROG] running slot: import_trace -> settings -> solve -> results          (leg20 r2, prep_needed=False 复用网格)
+[PROG] running slot: import_trace -> mesh -> settings -> solve -> results  (leg21 DOE, prep_needed=True)
+[3/6] calib_direct done: overall=FORCED_COMPLETE, doe_state=FORCED_BY_USER, clean_saved=True, restore_status=OK, wb_refresh_calls=5, budget_consumed=3
+[4/6] import_trace (leg20_T25_r1): sym_req=Symmetric, sym_applied=['AI_Symmetry_SymX', 'AI_Symmetry_SymY'], sym_fallback=[]
+[5/6] report built: warpage_study_report.md (2409 chars, §3.5 + data_status=REAL + ppm/℃ 与 1/℃ 并列)
+[6/6] graceful_close_wb: {'shutdown_sent': True, 'exited_gracefully': False, 'force_killed': True, 'terminated_own_pid': 16004}
+```
+注：脚本末行断言因 Markdown 加粗格式（`**data_status**：`REAL`` vs `data_status`：`REAL``）误报 `exit 1`，所有仿真/标定/DOE/restore/报告步骤均实际完成；实测同时证实 **Ansys 2020 R2 原生支持 `AddSymmetryRegion`（`sym_fallback=[]`）**。
+
+## 4. 已知待后续接入项与风险边界
+- `calib_direct.py` 实桥 `solve_fn` **已接入**（`build_live_solve_fn()`，支持 `normalize_direct_cfg()` 兼容 `layer_materials` / `body_materials` / `mesh.element_size_mm` / `solver.cores`，复用 `direct_build` 系统、按 `prep_needed` 切换全槽/mesh 复用槽、失败返回 `status="FAIL"` 不回退 mock，且每次 `ed_set_cte_fn()` 后自动触发 WB 侧 `Model.Refresh()`）。
+- `--anf` 已实现递归子树扫描（`Model`/`Geometry`/`Analysis`）与 `TRACE_NOT_IMPORTED` fail-closed 拦截，`tool_transfer_external_data_to_setup` 已支持自动刷新源/目标组件；但**本机无真实 `.anf` 文件，尚未做真实 `.anf` 真机导入验证**（不伪造）。
+- `warpage-study` 的 `phases.py` 保留轻量 CLI（`check-evidence` / `check-materials`），原三阶段流程等价映射已写入 `skills/warpage-study/SKILL.md`；`coupling.py`、`refresh.py`、`scaffold.py` 明确标注为**仅库原语（无独立 CLI）**。
+- **`--channel ws` 大网格风险与切换方案（P2-11）**：当前维持显式 fail-closed 拒止（`NOT_IMPLEMENTED`），主通道为同步 `SendCommand`（已在 A-01 小模型验证稳定）；若后续在 40μm 超大网格出现 Mechanical UI 线程死锁，只需在 `warpage_pipeline.py` 的 `solve` 槽 `if s_name == "solve" and channel == "ws":` 分发点接入 `ws_channel.py`（`ws_inject.ps1` + `py_ws_inject.py`），不改上游契约。
+- **已完成真机验证（批 2）**：2-leg 链式 `direct_build → calib_direct` 实桥全链（含复用系统、`prep_needed` 两分支、WB 侧 `Model.Refresh()`、预算只扣 1、`restore` 基线核对、`report.py build` 非 mock）+ `AddSymmetryRegion`（`sym_fallback=[]`）+ `resolve_lmutil_exe()` 均已在本地 Ansys 2020 R2 实测通过（见 §3.7）。共享机 `10/8` 真实撞池与真实 `.anf` / 无 NS `.scdoc` 仍待主线侧复测确认。

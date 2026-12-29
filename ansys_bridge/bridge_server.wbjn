@@ -621,12 +621,25 @@ def tool_transfer_external_data_to_setup(params):
     src_comp = src_sys.GetComponent(Name="Setup")
     target_cell_name = str(params.get("target_component", "Setup"))
     dst_comp = dst_sys.GetComponent(Name=target_cell_name)
+    if bool(params.get("refresh_source", True)):
+        try:
+            src_comp.Refresh()
+        except Exception:
+            pass
     src_comp.TransferData(TargetComponent=dst_comp)
+    refreshed_target = False
+    if bool(params.get("refresh_target", True)):
+        try:
+            dst_comp.Refresh()
+            refreshed_target = True
+        except Exception:
+            pass
     return {
         "linked": True,
         "source_system": unicode(src_sys.Name),
         "target_system": unicode(dst_sys.Name),
         "target_component": unicode(target_cell_name),
+        "refreshed_target": refreshed_target,
     }
 
 

@@ -462,6 +462,81 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
             fd = json.load(df)
         self.assertTrue((fd.get("solve_out_check") or {}).get("stale"))
 
+    def test_anf_fail_closed_19_body_mapping_and_largest_bottom_face(self) -> None:
+        import metrics_atoms as M
+
+        # 1. P0-4: bottom = 44 mm^2 inner window + 4.8 mm^2 outer rim -> MUST pick ONLY 44 mm^2 face
+        faces = [
+            {"id": 101, "z_min": 0.0, "z_max": 0.0, "area_mm2": 44.0},
+            {"id": 102, "z_min": 0.0, "z_max": 0.0, "area_mm2": 4.8},
+            {"id": 201, "z_min": 0.68, "z_max": 0.68, "area_mm2": 48.8},
+        ]
+        sel = M.select_largest_coplanar_face(faces, measure_surface="bottom")
+        self.assertEqual(sel["selected_face_id"], 101)
+        self.assertAlmostEqual(sel["selected_face_area_mm2"], 44.0)
+        self.assertEqual(sel["excluded_coplanar_ids"], [102])
+
+        # 2. P0-3: 19-body + copper layer_materials / body_materials accepted by validate_and_normalize_plan
+        plan19 = WP.load_default_plan()
+        plan19["materials"].pop("body_map", None)
+        plan19["materials"]["layer_materials"] = {f"Layer_{i}": "Copper" if i % 2 == 0 else "Prepreg" for i in range(1, 10)}
+        plan19["materials"]["body_materials"] = {f"Body_{i}": "EMC_A01" for i in range(10, 20)}
+        norm19, errs19, _ = WP.validate_and_normalize_plan(plan19)
+        self.assertEqual(errs19, [])
+        self.assertEqual(len(norm19["materials"]["body_map"]), 19)
+
+        # 3. P0-1: --anf requested but import_trace returns SKIPPED_NO_TRACE -> fail-closed TRACE_NOT_IMPORTED (rc=3)
+        anf_p = os.path.join(self.tmpdir, "real_like.anf")
+        with open(anf_p, "w", encoding="utf-8") as f:
+            f.write("ANF_STUB")
+
+        class _NoTraceBridge:
+            def __init__(self, out_dir: str) -> None:
+                self.out_dir = out_dir
+
+            def ping(self) -> dict:
+                return {"pong": True}
+
+            def inspect_project(self) -> dict:
+                return {"systems": []}
+
+            def create_static_structural(self, **kw) -> dict:
+                return {"system_name": "SYS"}
+
+            def create_external_data(self, disp: str, path: str) -> dict:
+                return {"system_name": "SYS_ED"}
+
+            def transfer_external_data_to_setup(self, src: str, dst: str, target_component: str = "Setup") -> dict:
+                return {"linked": True}
+
+            def build_parametric_sip_1q(self, **kw) -> dict:
+                return {"ok": True}
+
+            def ed_upsert_material(self, **kw) -> dict:
+                return {"ok": True}
+
+            def sync_and_open_mechanical(self, **kw) -> dict:
+                return {"ok": True}
+
+            def run_mech_slot(self, slot_name: str, **kw) -> dict:
+                if slot_name == "import_trace":
+                    return {"slot_data": {"slot_ok": True, "trace_status": "SKIPPED_NO_TRACE", "trace_candidates": [], "material_audit_verdict": "VERIFIED"}}
+                if slot_name == "results":
+                    with open(os.path.join(self.out_dir, "surface_nodes.json"), "w", encoding="utf-8") as sf:
+                        json.dump({"nodes": [[0.0, 0.0, 0.0, 1.0], [5.0, 5.0, 0.0, 10.0]]}, sf)
+                    return {"slot_data": {"slot_ok": True, "uz_max_um": 10.0, "uz_min_um": 1.0, "uz_range_um": 9.0}}
+                return {"slot_data": {"slot_ok": True}}
+
+        out_anf = os.path.join(self.tmpdir, "anf_fail_closed")
+        plan_anf = WP.load_default_plan()
+        plan_anf.setdefault("geometry", {})["anf_path"] = anf_p
+        rc_anf = WP.execute_warpage_plan(plan_anf, out_anf, mock=False, client=_NoTraceBridge(out_anf))
+        self.assertEqual(rc_anf, 3)
+        with open(os.path.join(out_anf, "fail_diag.json"), "r", encoding="utf-8") as df:
+            fd = json.load(df)
+        self.assertEqual(fd["failure_category"], "TRACE_NOT_IMPORTED")
+        self.assertIsNotNone(fd.get("external_data"))
+
 
 if __name__ == "__main__":
     unittest.main()

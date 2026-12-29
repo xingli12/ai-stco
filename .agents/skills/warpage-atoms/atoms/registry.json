@@ -34,16 +34,48 @@
     },
     "import_trace": {
       "slot": "import_trace",
-      "intent": "Assign body materials with fail-closed geometry audit and optional External Data trace mapping.",
+      "intent": "Assign body/layer materials with 4-state audit, 1/4 Symmetry Region (Symmetric/Frictionless), and optional External Data trace mapping.",
       "requires": [
         "ed_materials"
       ],
       "idempotent": true,
       "verified": true,
       "params": {
-        "body_material_map": {
+        "body_map": {
           "type": "object",
           "required": true
+        },
+        "body_materials": {
+          "type": "object",
+          "required": false
+        },
+        "layer_materials": {
+          "type": "object",
+          "required": false
+        },
+        "symmetry_type": {
+          "type": "enum",
+          "values": [
+            "Symmetric",
+            "Frictionless"
+          ],
+          "default": "Symmetric",
+          "required": false
+        },
+        "trace_material": {
+          "type": "string",
+          "default": "Copper",
+          "required": false
+        },
+        "trace_discretization": {
+          "type": "string",
+          "default": "Element",
+          "required": false
+        },
+        "trace_scope_all_bodies": {
+          "type": "boolean",
+          "default": true,
+          "required": false
         },
         "anf_path": {
           "type": "string",

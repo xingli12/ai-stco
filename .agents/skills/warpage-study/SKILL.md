@@ -26,3 +26,10 @@ description: Use when orchestrating an end-to-end SIP package warpage study acro
 3. **直写标定与门禁 DOE**：`calib_direct.py --project <dir> --config ... [--mock] [--force-doe]`，配合 `rounds.py`（轮次台账 + 二次/线性拟合诊断卡）与 `watch_run.py`（置顶进度窗，同时感知 `<direct>/pause_request` 与单跑 `waiting_<slot>.flag`）。
 4. **双通道人工介入**：暂停期支持 `warpage-tune` 口述调参或 Workbench GUI 手改材料（恢复时自动 diff 感知、确认补录 `interrupts.jsonl` 并触发 WB 侧刷新）。
 5. **正式报告**：`report.py build --project <dir>` 输出含 **§3.5 直写标定与数据状态**、**ppm/℃ 与 1/℃ 并列**、**CALIBRATED / FORCED_BY_USER / UNCALIBRATED 物理隔离 DOE 表** 及 **Q0–Q4 资格声明** 的 Markdown 报告。
+
+## 原三阶段流程 ↔ 本库 CLI 等价映射
+| 原三阶段 | 本库对应入口 | 说明 |
+|---|---|---|
+| 阶段 1：ECAD 前处理 | 外部输入侧 skill（`.sip → .anf` / 材料 / 实测）或 `sip-to-anf` | 直接提供 `.anf`、材料参数与实测数值 |
+| 阶段 2：建档、链式建工程与标定 | `orchestrator.py init/lock/plan` → `direct_build.py` → `calib_direct.py` + `rounds.py` | 含 `build_live_solve_fn`、自动 WB 侧 `Model.Refresh()`、预算与锁门禁 |
+| 阶段 3：门禁 DOE 与正式报告 | `calib_direct.py`（自动按收敛门禁放行 DOE）→ `report.py build --project <dir>` | `phases.py` 提供 `check-evidence` / `check-materials` 轻量 CLI；`coupling`/`refresh`/`scaffold` 为纯库原语 |

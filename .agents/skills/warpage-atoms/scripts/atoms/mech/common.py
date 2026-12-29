@@ -77,7 +77,83 @@ def _find_named_selection(ns_name):
         return objs[0]
     return None
 
-def _find_surface_selection(measure_surface, surface_ns_map):
+def _face_bounds_and_area(f):
+    """
+    Ansys 2020 R2 safe face geometry probe (GeoFaceWrapper lacks .BoundingBox).
+    Tries Vertices -> Edges(Vertices) -> BoundingBox -> Centroid.
+    Returns (xmin, ymin, zmin, xmax, ymax, zmax, area, tried_attrs) or (None, ..., tried_attrs).
+    """
+    tried = []
+    xs, ys, zs = [], [], []
+    # 1. Vertices
+    tried.append("Vertices")
+    try:
+        verts = getattr(f, "Vertices", None)
+        if verts:
+            for v in verts:
+                xs.append(float(v.X))
+                ys.append(float(v.Y))
+                zs.append(float(v.Z))
+    except Exception:
+        pass
+    # 2. Edges -> Vertices
+    if not xs:
+        tried.append("Edges.Vertices")
+        try:
+            edges = getattr(f, "Edges", None)
+            if edges:
+                for ed in edges:
+                    ev = getattr(ed, "Vertices", None) or []
+                    for v in ev:
+                        xs.append(float(v.X))
+                        ys.append(float(v.Y))
+                        zs.append(float(v.Z))
+        except Exception:
+            pass
+    # 3. BoundingBox (newer releases)
+    if not xs:
+        tried.append("BoundingBox")
+        try:
+            bb = getattr(f, "BoundingBox", None)
+            if bb is not None:
+                try:
+                    xs = [float(bb[0]), float(bb[3])]
+                    ys = [float(bb[1]), float(bb[4])]
+                    zs = [float(bb[2]), float(bb[5])]
+                except Exception:
+                    xs = [float(bb.MinCorner.X), float(bb.MaxCorner.X)]
+                    ys = [float(bb.MinCorner.Y), float(bb.MaxCorner.Y)]
+                    zs = [float(bb.MinCorner.Z), float(bb.MaxCorner.Z)]
+        except Exception:
+            pass
+    # 4. Centroid
+    if not xs:
+        tried.append("Centroid")
+        try:
+            cen = getattr(f, "Centroid", None)
+            if cen is not None:
+                xs = [float(cen[0])]
+                ys = [float(cen[1])]
+                zs = [float(cen[2])]
+        except Exception:
+            pass
+
+    if not xs:
+        return None, None, None, None, None, None, 0.0, tried
+
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+    zmin, zmax = min(zs), max(zs)
+    area = 0.0
+    try:
+        area = float(getattr(f, "Area", 0.0) or 0.0)
+    except Exception:
+        area = 0.0
+    if area <= 0.0:
+        area = abs(xmax - xmin) * abs(ymax - ymin)
+    return xmin, ymin, zmin, xmax, ymax, zmax, area, tried
+
+def _find_surface_selection(measure_surface, surface_ns_map, single_largest=True):
     ns_name = (surface_ns_map or {}).get(measure_surface)
     ns_obj = _find_named_selection(ns_name)
     if ns_obj is not None:
@@ -86,35 +162,45 @@ def _find_surface_selection(measure_surface, surface_ns_map):
     # Geometric exterior planar Z-extremum face fallback (never body centroid!)
     bodies = _iter_active_solid_bodies()
     face_records = []
+    last_tried = []
     for (_, b) in bodies:
         gb = b.GetGeoBody()
         for f in gb.Faces:
-            bb = f.BoundingBox
-            # BoundingBox in GeoData: (minX, minY, minZ, maxX, maxY, maxZ) or Corner properties
-            try:
-                zmin, zmax = float(bb[2]), float(bb[5])
-            except Exception:
-                zmin = float(bb.MinCorner.Z)
-                zmax = float(bb.MaxCorner.Z)
-            face_records.append((f.Id, zmin, zmax))
+            xmin, ymin, zmin, xmax, ymax, zmax, area, tried = _face_bounds_and_area(f)
+            last_tried = tried
+            if zmin is not None:
+                face_records.append((f.Id, xmin, ymin, zmin, xmax, ymax, zmax, area))
 
     if not face_records:
-        raise RuntimeError("No geometric faces available to resolve measure_surface=" + str(measure_surface))
+        raise RuntimeError(
+            "No geometric faces available to resolve measure_surface=%s (tried=%s)" % (str(measure_surface), str(last_tried))
+        )
 
-    global_zmin = min(r[1] for r in face_records)
-    global_zmax = max(r[2] for r in face_records)
+    global_zmin = min(r[3] for r in face_records)
+    global_zmax = max(r[6] for r in face_records)
     span_z = max(abs(global_zmax - global_zmin), 1e-9)
     tol = 1e-3 * span_z
 
     if str(measure_surface).lower() == "top":
-        hit_ids = [r[0] for r in face_records if abs(r[1] - global_zmax) <= tol and abs(r[2] - global_zmax) <= tol]
+        coplanar = [r for r in face_records if abs(r[3] - global_zmax) <= tol and abs(r[6] - global_zmax) <= tol]
     else:
-        hit_ids = [r[0] for r in face_records if abs(r[1] - global_zmin) <= tol and abs(r[2] - global_zmin) <= tol]
+        coplanar = [r for r in face_records if abs(r[3] - global_zmin) <= tol and abs(r[6] - global_zmin) <= tol]
 
-    if not hit_ids:
+    if not coplanar:
         raise RuntimeError("Could not locate planar faces for measure_surface=" + str(measure_surface))
+
+    if single_largest and len(coplanar) > 1:
+        # Select single largest-area coplanar face (inner window, excluding small outer rim)
+        best = max(coplanar, key=lambda r: r[7])
+        hit_ids = [best[0]]
+        src_tag = "auto_z_largest_face:%s:id=%s:area=%.6g:excluded=%d" % (
+            str(measure_surface), str(best[0]), best[7], len(coplanar) - 1
+        )
+    else:
+        hit_ids = [r[0] for r in coplanar]
+        src_tag = "auto_z_plane:" + str(measure_surface)
 
     sel = ExtAPI.SelectionManager.CreateSelectionInfo(SelectionTypeEnum.GeometryEntities)
     sel.Ids = hit_ids
-    return sel, "auto_z_plane:" + str(measure_surface)
+    return sel, src_tag
 '''

@@ -166,6 +166,21 @@ class TestViewer3DAndVisualPipeline(unittest.TestCase):
             self.assertIn("contour_iso.png", md)
             self.assertIn("contour_bottom.png", md)
 
+    def test_large_mesh_100k_nodes_downsampling_protection(self) -> None:
+        # Synthetic 100,000-node / 40,000-face mesh stress test (P1/P2-9)
+        n_nodes = 100_000
+        n_faces = 40_000
+        nodes = [[float(i % 200) * 0.04, float((i // 200) % 200) * 0.04, 0.0, 0.0, 0.0, float(i % 50) * 0.5] for i in range(n_nodes)]
+        faces = [{"body_idx": 0, "nodes": [i, i + 1, i + 2], "on_measure": 1 if i < 10000 else 0} for i in range(n_faces)]
+        big_mesh = {"quarter_symmetry": True, "measure_surface": "bottom", "bodies": ["Substrate"], "nodes": nodes, "faces": faces}
+        out_html = os.path.join(self.tmpdir, "big_100k.html")
+        V3D.export_warpage_html(big_mesh, {"case_id": "stress_100k", "uz_min_um": 0.0, "uz_max_um": 25.0, "uz_range_um": 25.0}, out_html, max_faces=25000)
+        self.assertTrue(os.path.isfile(out_html))
+        with open(out_html, "r", encoding="utf-8") as hf:
+            txt = hf.read()
+        self.assertIn("大网格保护已启用", txt)
+        self.assertIn('"downsampled":true', txt)
+
 
 if __name__ == "__main__":
     unittest.main()

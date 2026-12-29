@@ -1302,11 +1302,90 @@ fitCamera();
 """
 
 
-def export_warpage_html(mesh_3d: Dict[str, Any], meta: Dict[str, Any], out_html_path: str) -> str:
-    """Generate a single-file offline WebGL 3D interactive contour viewer (.html)."""
+def downsample_mesh_3d_for_html(
+    mesh_3d: Dict[str, Any],
+    max_faces: int = 25000,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Protect browser WebGL from freezing on large 40um meshes (50k-200k+ nodes):
+    - If face count <= max_faces: return mesh_3d unmodified.
+    - Otherwise stride-sample faces (preserving measure-surface faces preferentially),
+      compact referenced nodes, and return downsampling metadata for HUD display.
+    """
+    nodes = mesh_3d.get("nodes") or []
+    faces = mesh_3d.get("faces") or []
+    orig_n = len(nodes)
+    orig_f = len(faces)
+    if orig_f <= int(max_faces):
+        return mesh_3d, {
+            "downsampled": False,
+            "original_node_count": orig_n,
+            "original_face_count": orig_f,
+            "embedded_node_count": orig_n,
+            "embedded_face_count": orig_f,
+        }
+
+    meas_faces = [fc for fc in faces if fc.get("on_measure")]
+    other_faces = [fc for fc in faces if not fc.get("on_measure")]
+    meas_budget = min(len(meas_faces), max(int(max_faces * 0.45), 1))
+    other_budget = max(int(max_faces) - meas_budget, 1)
+
+    def _stride(items: List[Any], cap: int) -> List[Any]:
+        if len(items) <= cap:
+            return items
+        step = max(1, len(items) // cap)
+        return items[::step][:cap]
+
+    kept_faces = _stride(meas_faces, meas_budget) + _stride(other_faces, other_budget)
+    old_to_new: Dict[int, int] = {}
+    new_nodes: List[Any] = []
+    new_faces: List[Dict[str, Any]] = []
+    for fc in kept_faces:
+        new_idxs: List[int] = []
+        for idx in fc["nodes"]:
+            ii = int(idx)
+            ni = old_to_new.get(ii)
+            if ni is None:
+                ni = len(new_nodes)
+                old_to_new[ii] = ni
+                new_nodes.append(nodes[ii])
+            new_idxs.append(ni)
+        new_faces.append({
+            "body_idx": fc.get("body_idx", 0),
+            "nodes": new_idxs,
+            "on_measure": fc.get("on_measure", 0),
+        })
+
+    slim = dict(mesh_3d)
+    slim["nodes"] = new_nodes
+    slim["faces"] = new_faces
+    return slim, {
+        "downsampled": True,
+        "original_node_count": orig_n,
+        "original_face_count": orig_f,
+        "embedded_node_count": len(new_nodes),
+        "embedded_face_count": len(new_faces),
+    }
+
+
+def export_warpage_html(
+    mesh_3d: Dict[str, Any],
+    meta: Dict[str, Any],
+    out_html_path: str,
+    max_faces: int = 25000,
+) -> str:
+    """Generate a single-file offline WebGL 3D interactive contour viewer (.html) with large-mesh protection."""
     title = str(meta.get("case_id") or "Warpage_3D")
-    mesh_json = json.dumps(mesh_3d, ensure_ascii=False, separators=(",", ":"))
-    meta_json = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+    slim_mesh, ds_info = downsample_mesh_3d_for_html(mesh_3d, max_faces=max_faces)
+    meta_out = dict(meta)
+    meta_out["viewer_mesh_stats"] = ds_info
+    if ds_info["downsampled"]:
+        meta_out["downsampled_notice"] = (
+            f"大网格保护已启用：HTML 抽样渲染 {ds_info['embedded_face_count']}/{ds_info['original_face_count']} 面"
+            "（完整精度请用 .vtu）"
+        )
+    mesh_json = json.dumps(slim_mesh, ensure_ascii=False, separators=(",", ":"))
+    meta_json = json.dumps(meta_out, ensure_ascii=False, separators=(",", ":"))
 
     html = (
         _HTML_TEMPLATE

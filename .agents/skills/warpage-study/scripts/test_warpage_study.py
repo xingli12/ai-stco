@@ -527,6 +527,18 @@ class TestWarpageStudy(unittest.TestCase):
         st_lic = O._read_json(os.path.join(proj_lic, "02_state", "state.json"))
         self.assertEqual(st_lic["budget"]["consumed"], 0)
 
+        # 10. Verify normalize_direct_cfg supports project alias keys (layer_materials, body_materials, mesh.element_size_mm=0.04)
+        norm_cfg = CD.normalize_direct_cfg({
+            "layer_materials": {"Cu1": "Copper"},
+            "body_materials": {"EMC": "EMC_A01"},
+            "mesh": {"element_size_mm": 0.04, "element_order": "quadratic"},
+            "solver": {"cores": 4},
+        })
+        self.assertEqual(norm_cfg["body_map"], {"Cu1": "Copper", "EMC": "EMC_A01"})
+        self.assertAlmostEqual(norm_cfg["element_size_mm"], 0.04)
+        self.assertEqual(norm_cfg["element_order"], "quadratic")
+        self.assertEqual(norm_cfg["cores"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()
