@@ -30,6 +30,7 @@ SELF_TESTS: List[Tuple[str, List[str]]] = [
     ("test_warpage_study.py", []),
     ("test_build_and_watch.py", []),
     ("test_offline_e2e.py", []),
+    ("test_project_w_fixture.py", []),
 ]
 
 NO_SELF_TEST: Dict[str, str] = {
