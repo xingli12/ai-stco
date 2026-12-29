@@ -185,17 +185,44 @@ def launch_managed_wb(
     return {"mode": "live", "port": chosen_port, "process_record": rec, "proc": proc}
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Best-effort cross-platform liveness probe (read-only)."""
+    if int(pid) <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            return str(int(pid)) in (res.stdout or "")
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
 def graceful_close_wb(
     client: Optional[Any],
     proc_record: Optional[Dict[str, Any]] = None,
     save_before_close: bool = True,
     wbpj_path: Optional[str] = None,
     kill_own_tree: bool = True,
+    wait_timeout_sec: float = 20.0,
+    poll_interval_sec: float = 0.5,
+    pid_alive_fn: Optional[Any] = None,
+    force_kill_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Graceful shutdown protocol:
     1. Save & shutdown via bridge (never close unsaved dirty project!)
-    2. Only terminate our own recorded RunWB2_pid tree (never unrelated processes).
+    2. Poll own RunWB2_pid until exited (up to wait_timeout_sec)
+    3. Force-terminate own PID tree ONLY if still alive after graceful wait or shutdown failed.
     """
     shutdown_sent = False
     if client is not None and hasattr(client, "shutdown"):
@@ -205,21 +232,49 @@ def graceful_close_wb(
         except Exception:
             shutdown_sent = False
 
-    killed_pid: Optional[int] = None
     own_pid = int((proc_record or {}).get("RunWB2_pid", 0))
-    if kill_own_tree and own_pid > 0 and own_pid != os.getpid():
-        time.sleep(1.0)
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(own_pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=20,
-            )
-            killed_pid = own_pid
-        except Exception:
-            pass
-    return {"shutdown_sent": shutdown_sent, "terminated_own_pid": killed_pid}
+    alive_check = pid_alive_fn if pid_alive_fn is not None else _is_pid_alive
+    exited_gracefully = False
+    force_killed = False
+    killed_pid: Optional[int] = None
+
+    if own_pid > 0 and own_pid != os.getpid():
+        if shutdown_sent:
+            deadline = time.time() + max(0.0, float(wait_timeout_sec))
+            while True:
+                if not alive_check(own_pid):
+                    exited_gracefully = True
+                    break
+                if time.time() >= deadline:
+                    break
+                time.sleep(max(0.01, float(poll_interval_sec)))
+        else:
+            exited_gracefully = not alive_check(own_pid)
+
+        if not exited_gracefully and kill_own_tree:
+            if force_kill_fn is not None:
+                force_kill_fn(own_pid)
+                force_killed = True
+                killed_pid = own_pid
+            else:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(own_pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=20,
+                    )
+                    force_killed = True
+                    killed_pid = own_pid
+                except Exception:
+                    pass
+
+    return {
+        "shutdown_sent": shutdown_sent,
+        "exited_gracefully": exited_gracefully,
+        "force_killed": force_killed,
+        "terminated_own_pid": killed_pid,
+    }
 
 
 def _self_test() -> int:
@@ -232,6 +287,41 @@ def _self_test() -> int:
     pmap = {200: 100, 300: 200, 999: 1}
     assert is_pid_in_subtree(300, 100, ppid_map=pmap) is True
     assert is_pid_in_subtree(999, 100, ppid_map=pmap) is False
+
+    # Verify graceful_close_wb branches:
+    # (a) shutdown_sent=True and PID exits -> NO force kill
+    class _OkClient:
+        def shutdown(self, **kw: Any) -> None:
+            pass
+
+    kills_a: List[int] = []
+    r_a = graceful_close_wb(
+        _OkClient(),
+        proc_record={"RunWB2_pid": 999991},
+        wait_timeout_sec=0.2,
+        poll_interval_sec=0.05,
+        pid_alive_fn=lambda pid: False,
+        force_kill_fn=lambda pid: kills_a.append(pid),
+    )
+    assert r_a["shutdown_sent"] is True and r_a["exited_gracefully"] is True
+    assert r_a["force_killed"] is False and kills_a == []
+
+    # (b) shutdown fails & PID stays alive -> force kill own PID
+    class _FailClient:
+        def shutdown(self, **kw: Any) -> None:
+            raise RuntimeError("boom")
+
+    kills_b: List[int] = []
+    r_b = graceful_close_wb(
+        _FailClient(),
+        proc_record={"RunWB2_pid": 999992},
+        wait_timeout_sec=0.1,
+        poll_interval_sec=0.05,
+        pid_alive_fn=lambda pid: True,
+        force_kill_fn=lambda pid: kills_b.append(pid),
+    )
+    assert r_b["shutdown_sent"] is False and r_b["exited_gracefully"] is False
+    assert r_b["force_killed"] is True and kills_b == [999992]
 
     td = tempfile.mkdtemp(prefix="wb_life_test_")
     try:

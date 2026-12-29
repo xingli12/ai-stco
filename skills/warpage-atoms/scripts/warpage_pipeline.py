@@ -472,13 +472,15 @@ def execute_warpage_plan(
     try:
         proj_info = bridge.inspect_project()
         existing_sys = {s["name"] for s in (proj_info.get("systems") or [])}
+        geom_cfg = plan.get("geometry") or {}
+        anf_raw = str(geom_cfg.get("anf_path") or "").strip()
+        has_scdoc = geom_cfg.get("source") == "geometry_file" and bool(geom_cfg.get("scdoc_path"))
+
         if sys_name not in existing_sys:
             created = bridge.create_static_structural(display_name=case_id)
             sys_name = str(created["system_name"])
             plan["system_name"] = sys_name
 
-            geom_cfg = plan.get("geometry") or {}
-            anf_raw = str(geom_cfg.get("anf_path") or "").strip()
             if anf_raw:
                 if not os.path.isfile(anf_raw):
                     raise FileNotFoundError(f"ANF file not found: {anf_raw}")
@@ -491,7 +493,7 @@ def execute_warpage_plan(
                 bridge.transfer_external_data_to_setup(str(ed_res["system_name"]), sys_name, target_component="Setup")
                 slot_receipts["external_data"] = {"source_system": ed_res["system_name"], "staged_anf": staged_anf}
 
-            if geom_cfg.get("source") == "geometry_file" and geom_cfg.get("scdoc_path"):
+            if has_scdoc:
                 staged_dir = os.path.join(out_dir_abs, "staged_inputs")
                 os.makedirs(staged_dir, exist_ok=True)
                 src_geom = str(geom_cfg["scdoc_path"])
@@ -503,9 +505,15 @@ def execute_warpage_plan(
             else:
                 p_args = dict(geom_cfg.get("parametric_params") or {})
                 bridge.build_parametric_sip_1q(system_name=sys_name, **p_args)
+        else:
+            if anf_raw or has_scdoc:
+                raise ValueError(
+                    f"REUSE_SYSTEM_INPUT_CONFLICT: system '{sys_name}' already exists; "
+                    "refusing to silently ignore --anf/--scdoc (create a new system or omit --anf/--scdoc)."
+                )
 
-            if mandatory_geom_pause:
-                _maybe_pause("geometry", mandatory=True)
+        if mandatory_geom_pause:
+            _maybe_pause("geometry", mandatory=True)
 
         if "ed_materials" in slots:
             current_slot = "ed_materials"

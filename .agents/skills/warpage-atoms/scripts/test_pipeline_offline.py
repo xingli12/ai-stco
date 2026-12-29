@@ -264,6 +264,58 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         self.assertIn("waiting_geometry.flag", paused_slots)
         self.assertIn("waiting_solve.flag", paused_slots)
 
+    def test_reuse_existing_system_rejects_anf_scdoc_and_triggers_geom_pause(self) -> None:
+        anf_p = os.path.join(self.tmpdir, "reuse.anf")
+        with open(anf_p, "w", encoding="utf-8") as f:
+            f.write("MOCK")
+
+        class _ReuseBridge:
+            def ping(self) -> dict:
+                return {"pong": True}
+
+            def inspect_project(self) -> dict:
+                return {"systems": [{"name": "SYS"}]}
+
+            def ed_upsert_material(self, **kwargs) -> dict:
+                return {"material_name": kwargs["material_name"]}
+
+            def sync_and_open_mechanical(self, **kwargs) -> dict:
+                return {"ok": True}
+
+            def run_mech_slot(self, slot_name: str, **kwargs) -> dict:
+                raise RuntimeError(f"stop_at_{slot_name}")
+
+        # (a) Reusing existing SYS with --anf MUST fail closed (REUSE_SYSTEM_INPUT_CONFLICT)
+        plan_bad = WP.load_default_plan()
+        plan_bad.setdefault("geometry", {})["anf_path"] = anf_p
+        out_bad = os.path.join(self.tmpdir, "reuse_conflict")
+        rc_bad = WP.execute_warpage_plan(plan_bad, out_bad, mock=False, client=_ReuseBridge())
+        self.assertNotEqual(rc_bad, 0)
+        with open(os.path.join(out_bad, "fail_diag.json"), "r", encoding="utf-8") as df:
+            diag = json.load(df)
+        self.assertIn("REUSE_SYSTEM_INPUT_CONFLICT", diag["error"])
+
+        # (b) Reusing existing SYS without --anf/--scdoc MUST still trigger mandatory geometry pause!
+        seen_flags = []
+
+        def _fake_wait(wait_flag: str, cont_flag: str) -> None:
+            seen_flags.append(os.path.basename(wait_flag))
+            with open(cont_flag, "w", encoding="utf-8") as cf:
+                cf.write("CONTINUE\n")
+
+        plan_ok = WP.load_default_plan()
+        plan_ok.setdefault("geometry", {})["pause_geometry"] = True
+        out_ok = os.path.join(self.tmpdir, "reuse_geom_pause")
+        WP.execute_warpage_plan(
+            plan_ok,
+            out_ok,
+            mock=False,
+            client=_ReuseBridge(),
+            auto=True,
+            pause_wait_fn=_fake_wait,
+        )
+        self.assertIn("waiting_geometry.flag", seen_flags)
+
 
 if __name__ == "__main__":
     unittest.main()
