@@ -1,0 +1,85 @@
+# Rebuild 辩证评估与优化落地说明（2026-12-29）
+
+本文档记录基于 `docs/rebuild/` 缺口清单对 `ai-stco` 4 个 Skill 与 Workbench Bridge 进行辩证评估、分批优化（提交 `0139735`）及本地 **Ansys 2020 R2** 实测验证的完整结果。
+
+---
+
+## 1. 范围决策与辩证取舍
+
+| 模块 / 项 | 决策 | 依据与说明 |
+|---|---|---|
+| `sip-to-anf`（A） | **沿用现有并保持 mock 可跑** | 复用既有流程，验收直接从 `.anf` 起始（mock 路径全绿）。 |
+| `material-cte-e-calc`（E.1）、`measured-warpage-extract`（E.2） | **延后** | 当前材料 CTE/E 与实测翘曲均作为 skill 输入直接提供。 |
+| `Model.RefreshMaterials()` 禁令 | **本机实测确认保留** | 经受控真机探针在 Ansys 2020 R2 实测，调用后 **25.01s 超时挂死**（见 §3.1）；改材料后一律在 Workbench 侧执行 `Model.Refresh()`。 |
+| `SendCommand` vs WS 注入（B.3） | **保留同步桥为主，`--channel ws` 预留** | 本机 1/4 模型连续 10 次真实求解零死锁，不盲目替换为更复杂的 WS 注入；仅保留 `--channel ws` 可选参数供未来大网格使用。 |
+| 内嵌 HUD vs 独立 `watch_run.py`（B.5） | **独立进程监控窗为主** | Bridge 仅新增轻量非 UI 接口（`get_status`/`log_event`/`close_spaceclaim`/`close_project`/`shutdown`）；置顶进度窗与暂停/继续按钮由 `watch_run.py` 承担。 |
+| `gridcut_opengl.exe`（B.1） | **不硬编码** | 本机 `v202\aisol\bin\winx64\gridcut_opengl.exe` 不存在，避免死路径依赖。 |
+| `warpage-tune` 温度三义（D.2/D.7） | **严格隔离并禁止改 `Tref`** | 修正 `set_env_temp` 参数名（`tref_c` → `temp_c`），显式禁止通过 `warpage-tune` 修改无应力参考温度 `Tref`。 |
+| 暂停协议分工（B.4/B.11/D.5） | **双协议并存、统一感知** | 单跑插槽用 `waiting_<slot>.flag` / `continue_<slot>.flag`；批跑检查点用 `<direct>/pause_request`；`watch_run.py` 统一感知与触发。 |
+
+---
+
+## 2. 本次落地改动汇总（`0139735`）
+
+### 2.1 P0：单装隔离与口径修复
+- [test_viewer_3d.py](file:///f:/workspace/ai-stco/skills/warpage-atoms/scripts/test_viewer_3d.py) 与 [warpage_pipeline.py](file:///f:/workspace/ai-stco/skills/warpage-atoms/scripts/warpage_pipeline.py)：解除跨 skill 硬依赖，支持单独安装 `warpage-atoms` 隔离自检全绿。
+- [metrics_atoms.py](file:///f:/workspace/ai-stco/skills/warpage-atoms/scripts/metrics_atoms.py)：docstring 统一为 `0.90*Hx`（与 5% 全尺寸 = 10% 半尺寸实现一致）。
+- [viewer_3d.py](file:///f:/workspace/ai-stco/skills/warpage-atoms/scripts/viewer_3d.py)：图例显式区隔「全模型诊断参考」与「单测量面主口径」。
+
+### 2.2 P1a：Bridge 扩展与 `warpage-atoms` 生命周期
+- [bridge_server.wbjn](file:///f:/workspace/ai-stco/ansys_bridge/bridge_server.wbjn) & [ansys_client.py](file:///f:/workspace/ai-stco/ai_controller/ansys_client.py)：新增 `get_status`、`log_event`、`close_spaceclaim`、`close_project`、`shutdown`、`open_wbpj`。
+- 新增 [wb_lifecycle.py](file:///f:/workspace/ai-stco/skills/warpage-atoms/scripts/wb_lifecycle.py)（自动扫端口跳过监听与 `WinError 10013`、`process_record.txt` + `_bridge/started_pids.txt` PID 树归属校验、优雅关机仅清理 own PID 树）。
+- 新增 [gen_registry.py](file:///f:/workspace/ai-stco/skills/warpage-atoms/scripts/gen_registry.py) + `atoms/registry.json`、[atom_runner.py](file:///f:/workspace/ai-stco/skills/warpage-atoms/scripts/atom_runner.py)（`--dry-run` preflight 拦截未知原子/越界/乱序/对象句柄/非 ASCII 参数）。
+- 升级 [warpage_pipeline.py](file:///f:/workspace/ai-stco/skills/warpage-atoms/scripts/warpage_pipeline.py)：补全 `--mode`/`--anf`/`--scdoc`/`--bridge-port auto`/`--auto|--no-auto`/`--materials-spec`/`--autofix`/`--channel`/`--cores`（1–12）及 ASCII 路径校验。
+
+### 2.3 P1b：`warpage-tune` 19 命令与 Attach 三级门
+- 新增 [commands.json](file:///f:/workspace/ai-stco/skills/warpage-tune/commands.json)、[mock_bridge.py](file:///f:/workspace/ai-stco/skills/warpage-tune/scripts/mock_bridge.py)、[session.py](file:///f:/workspace/ai-stco/skills/warpage-tune/scripts/session.py)。
+- 升级 [warpage_tune.py](file:///f:/workspace/ai-stco/skills/warpage-tune/scripts/warpage_tune.py)：新增 `exec` / `commands` / `--selftest`，实现 attach 三级命令门（`always` / `paused_only` / `forbidden`）、PID 树锚定、活动 leg fail-closed、`close` 仅回放 `source=user` 并用 `--source restore` 保存落盘、严格禁止改 `Tref`。
+
+### 2.4 P1c + P2：`warpage-study` CLI 全闭环与诊断增强
+- 新增 [rounds.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/rounds.py)（轮次台账 + 诊断卡 + 零灵敏度 `Model.Refresh()` 提醒）、[planbuild.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/planbuild.py)、[phases.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/phases.py)（不可变目录 + `MODEL_STATE_CHANGED.flag` + 反循环 `evidence_check` + `material_audit`）、[refresh.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/refresh.py)、[coupling.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/coupling.py)、[scaffold.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/scaffold.py)、[test_offline_e2e.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/test_offline_e2e.py)。
+- 升级 [orchestrator.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/orchestrator.py)（`init/lock/plan/status/budget` CLI）、[calib_direct.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/calib_direct.py)（`--mock` / 实桥 CLI + 单装兜底）、[report.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/report.py)（`build --project` + §3.5 + `ppm/℃` 与 `1/℃` 并列）、[watch_run.py](file:///f:/workspace/ai-stco/skills/warpage-study/scripts/watch_run.py)（统一感知 `pause_request` 与 `waiting_<slot>.flag`）。
+- 补全 3 个核心 skill 的中文口述与定案口径 [SKILL.md](file:///f:/workspace/ai-stco/skills/warpage-study/SKILL.md)。
+
+---
+
+## 3. 验证结果（真机 + 离线 + 单装隔离）
+
+### 3.1 本地 Ansys 2020 R2 真机实测（1）`Model.RefreshMaterials()`
+```text
+[3/5] Mechanical open & responsive. Materials before edit: {'system_name': 'SYS', 'slot_data': {'ok': True, 'materials': ['EMC_PROBE', 'Structural Steel']}, 'slot_name': 'probe_before'}
+[4/5] Mutated EMC_PROBE 25C CTE -> 12.0 ppm/C in Engineering Data.
+[5/5] Model.RefreshMaterials() FAILED/HUNG after 25.01s: TimeoutError: timed out
+```
+结论：证实 Ansys 2020 R2 调用 `Model.RefreshMaterials()` 会挂死超时，必须仅使用 Workbench 侧 `Model.Refresh()`。
+
+### 3.2 本地 Ansys 2020 R2 真机冒烟实测（2）`0139735` 新增生命周期与 Bridge Action
+```text
+[1/6] launch_managed_wb OK: port=18080, RunWB2_pid=18440, owner_ok=yes
+[2/6] ping OK on :18080
+[3/6] log_event OK: 2026-12-29T05:50:43Z | PROG | SMOKE_TEST_EVENT_0139735
+[4/6] get_status OK: pid=21964, system_count=0, events=1
+[5/6] close_spaceclaim OK: {'closed_spaceclaim_systems': []}
+[6/6] close_project OK: {'saved_before_close': True, 'closed': True}, wbpj_exists=True
+[CLEANUP] graceful_close_wb OK: {'shutdown_sent': True, 'terminated_own_pid': 18440}
+exited 0 (40s)
+```
+
+### 3.3 离线与单装隔离质量门（全部 `rc=0`）
+- `ai_controller/test_ansys_client.py`：`Ran 5 tests ... OK`
+- 整库 `check_all.py` + `sync_install.py`：
+  - `warpage-atoms`（27 files synced，12 个注册测试全绿）
+  - `warpage-tune`（9 files synced，5 个注册测试全绿）
+  - `warpage-study`（21 files synced，18 个注册测试全绿）
+  - `sip-to-anf`（4 files synced，自检全绿）
+- 无上级仓库、无兄弟 skill、无 `AI_STCO_REPO_ROOT` 的临时隔离目录自检：
+  - `[PASS ISOLATED] warpage-atoms (rc=0)`
+  - `[PASS ISOLATED] warpage-tune (rc=0)`
+  - `[PASS ISOLATED] warpage-study (rc=0)`
+  - `[PASS ISOLATED] sip-to-anf (rc=0)`
+
+---
+
+## 4. 已知待后续接入项
+- `calib_direct.py` 的实桥 CLI 已接好 `ed_set_cte` / `ed_snapshot` / `ed_refresh` / `save`，但其 `solve_fn` 实桥分支仍需在绑定真实 `.anf` / `.scdoc` 几何与 `plan` 后对接 `warpage_pipeline.execute_warpage_plan`（当前 `--mock` 路径已完全打通）。
+- 真实 `.anf` 与 `material-cte-e-calc` / `measured-warpage-extract` 按计划后续按需接入。
