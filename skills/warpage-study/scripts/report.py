@@ -94,9 +94,24 @@ def build_report_md(summary: Dict[str, Any], source: str = "real_solve") -> str:
         "|---:|---|---:|---|",
     ]
     for t_key, info in sorted(temps.items(), key=lambda kv: float(kv[0])):
+        ppm_val = float(info.get("final_cte_ppm", 0.0))
         lines.append(
-            f"| {float(t_key):g} | `{info.get('material')}` | {float(info.get('final_cte_ppm', 0.0)):.4f} | `{info.get('verdict')}` |"
+            f"| {float(t_key):g} | `{info.get('material')}` | {ppm_val:.4f} ppm/℃ (`{ppm_val * 1e-6:.6e}` 1/℃) | `{info.get('verdict')}` |"
         )
+    lines.append("")
+
+    # §3.5 Direct Calibration Summary Block (data_status alert + measured_source + convergence)
+    data_status = str(summary.get("data_status") or ("REAL" if source == "real_solve" else "MOCK"))
+    lines.append("## §3.5 直写标定与数据状态")
+    lines.append("")
+    if data_status != "REAL":
+        lines.append(f"> [!WARNING] 当前报告 `data_status = {data_status}`（非真实求解数据），仅用于离线流程演练，不可作为工程签字依据。")
+        lines.append("")
+    converged_all = all(str(v.get("verdict")) == "CONVERGED" for v in temps.values()) if temps else False
+    lines.append(f"- **data_status**：`{data_status}`")
+    lines.append(f"- **measured_source**：`{summary.get('measured_source') or 'N/A'}`")
+    lines.append(f"- **converged_all**：`{converged_all}`")
+    lines.append(f"- **DOE 三态**：`{summary.get('doe_state')}`")
     lines.append("")
 
     # Physically isolated DOE ranking tables (Review P1 #10)
@@ -137,6 +152,40 @@ def _self_test() -> int:
     return 0
 
 
+def build_report_from_project(project_dir: str, out_md_path: Optional[str] = None, source: str = "real_solve") -> str:
+    """Read <project>/03_runs/direct/summary.json and render full Markdown report."""
+    summary_path = os.path.join(os.path.abspath(project_dir), "03_runs", "direct", "summary.json")
+    if not os.path.isfile(summary_path):
+        raise FileNotFoundError(f"Missing summary.json: {summary_path}")
+    with open(summary_path, "r", encoding="utf-8") as f:
+        summary = json.load(f)
+    md = build_report_md(summary, source=source)
+    target = out_md_path or os.path.join(os.path.abspath(project_dir), "04_reports", "warpage_study_report.md")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "w", encoding="utf-8") as rf:
+        rf.write(md)
+    return target
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+
+    raw = argv if argv is not None else sys.argv[1:]
+    if "--self-test" in raw or "self-test" in raw:
+        return _self_test()
+
+    parser = argparse.ArgumentParser(description="Render warpage-study Markdown report.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_b = sub.add_parser("build")
+    p_b.add_argument("--project", required=True)
+    p_b.add_argument("--out", default=None)
+    p_b.add_argument("--source", default="real_solve")
+
+    args = parser.parse_args(raw)
+    out_path = build_report_from_project(args.project, out_md_path=args.out, source=args.source)
+    print(f"[OK] Report written to {out_path}")
+    return 0
+
+
 if __name__ == "__main__":
-    if "--self-test" in sys.argv or "self-test" in sys.argv:
-        sys.exit(_self_test())
+    sys.exit(main())

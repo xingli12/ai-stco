@@ -341,6 +341,38 @@ class Ansys2020BridgeClient:
             params["system_name"] = system_name
         return self.call_action("exec_custom_script", params)
 
+    def get_status(self) -> Dict[str, Any]:
+        """Query bridge runtime status (port, pid, system_count, recent_events)."""
+        return self.call_action("get_status", {})
+
+    def log_event(self, message: str, level: str = "INFO", log_path: Optional[str] = None) -> Dict[str, Any]:
+        """Record a progress event on the bridge and optionally append to a log file."""
+        params: Dict[str, Any] = {"message": message, "level": level}
+        if log_path:
+            params["log_path"] = log_path
+        return self.call_action("log_event", params)
+
+    def close_spaceclaim(self, system_name: Optional[str] = None) -> Dict[str, Any]:
+        """Gracefully exit SpaceClaim Geometry container(s) if open."""
+        params: Dict[str, Any] = {}
+        if system_name:
+            params["system_name"] = system_name
+        return self.call_action("close_spaceclaim", params)
+
+    def close_project(self, save_before_close: bool = True, wbpj_path: Optional[str] = None) -> Dict[str, Any]:
+        """Save (if requested) and gracefully close open Mechanical databases."""
+        params: Dict[str, Any] = {"save_before_close": save_before_close}
+        if wbpj_path:
+            params["wbpj_path"] = wbpj_path
+        return self.call_action("close_project", params)
+
+    def shutdown(self, save_before_close: bool = False, wbpj_path: Optional[str] = None) -> Dict[str, Any]:
+        """Gracefully shut down the Workbench bridge server."""
+        params: Dict[str, Any] = {"save_before_close": save_before_close}
+        if wbpj_path:
+            params["wbpj_path"] = wbpj_path
+        return self.call_action("shutdown", params)
+
 
 def get_llm_tool_schemas() -> List[Dict[str, Any]]:
     """OpenAI / MCP compatible JSON tool definitions for direct LLM Agent integration."""

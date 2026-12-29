@@ -1,0 +1,215 @@
+{
+  "schema_version": "1.0",
+  "generated_by": "scripts/gen_registry.py",
+  "slot_order": [
+    "ed_materials",
+    "import_trace",
+    "mesh",
+    "settings",
+    "solve",
+    "results"
+  ],
+  "atoms": {
+    "ed_materials": {
+      "slot": "ed_materials",
+      "intent": "Upsert temperature-dependent SIP materials in Workbench Engineering Data (CTE externally in ppm/C).",
+      "requires": [],
+      "idempotent": true,
+      "verified": true,
+      "params": {
+        "tref_c": {
+          "type": "number",
+          "range": [
+            -50.0,
+            400.0
+          ],
+          "default": 175.0,
+          "required": false
+        },
+        "definitions": {
+          "type": "array",
+          "required": true
+        }
+      }
+    },
+    "import_trace": {
+      "slot": "import_trace",
+      "intent": "Assign body materials with fail-closed geometry audit and optional External Data trace mapping.",
+      "requires": [
+        "ed_materials"
+      ],
+      "idempotent": true,
+      "verified": true,
+      "params": {
+        "body_material_map": {
+          "type": "object",
+          "required": true
+        },
+        "anf_path": {
+          "type": "string",
+          "required": false,
+          "ascii_only": true
+        },
+        "scdoc_path": {
+          "type": "string",
+          "required": false,
+          "ascii_only": true
+        }
+      }
+    },
+    "mesh": {
+      "slot": "mesh",
+      "intent": "Generate conformal shared-topology 3D mesh (linear or quadratic).",
+      "requires": [
+        "import_trace"
+      ],
+      "idempotent": true,
+      "verified": true,
+      "params": {
+        "element_size_mm": {
+          "type": "number",
+          "range": [
+            0.05,
+            5.0
+          ],
+          "default": 0.4,
+          "required": false
+        },
+        "element_order": {
+          "type": "enum",
+          "values": [
+            "linear",
+            "quadratic"
+          ],
+          "default": "linear",
+          "required": false
+        },
+        "resolution": {
+          "type": "integer",
+          "range": [
+            1,
+            7
+          ],
+          "default": 4,
+          "required": false
+        }
+      }
+    },
+    "settings": {
+      "slot": "settings",
+      "intent": "Configure thermal load temperature, symmetry/Z-pin BCs, Large Deflection, and solver cores.",
+      "requires": [
+        "mesh"
+      ],
+      "idempotent": true,
+      "verified": true,
+      "params": {
+        "temp_c": {
+          "type": "number",
+          "range": [
+            -65.0,
+            350.0
+          ],
+          "default": 25.0,
+          "required": true
+        },
+        "tref_c": {
+          "type": "number",
+          "range": [
+            -50.0,
+            400.0
+          ],
+          "default": 175.0,
+          "required": false
+        },
+        "cores": {
+          "type": "integer",
+          "range": [
+            1,
+            12
+          ],
+          "default": 4,
+          "required": false
+        },
+        "large_deflection": {
+          "type": "boolean",
+          "default": true,
+          "required": false
+        },
+        "quarter_symmetry": {
+          "type": "boolean",
+          "default": true,
+          "required": false
+        }
+      }
+    },
+    "solve": {
+      "slot": "solve",
+      "intent": "Run Static Structural thermo-mechanical solve with HPC core fallback and license detection.",
+      "requires": [
+        "settings"
+      ],
+      "idempotent": true,
+      "verified": true,
+      "params": {
+        "channel": {
+          "type": "enum",
+          "values": [
+            "bridge",
+            "ws"
+          ],
+          "default": "bridge",
+          "required": false
+        },
+        "autofix": {
+          "type": "enum",
+          "values": [
+            "off",
+            "on"
+          ],
+          "default": "off",
+          "required": false
+        }
+      }
+    },
+    "results": {
+      "slot": "results",
+      "intent": "Extract single-surface directional Z warpage, signed bow, 3D WebGL HTML, VTU, and 4-view PNGs.",
+      "requires": [
+        "solve"
+      ],
+      "idempotent": true,
+      "verified": true,
+      "params": {
+        "measure_surface": {
+          "type": "enum",
+          "values": [
+            "bottom",
+            "top"
+          ],
+          "default": "bottom",
+          "required": false
+        },
+        "dd_scope": {
+          "type": "enum",
+          "values": [
+            "bottom",
+            "top",
+            "all"
+          ],
+          "default": "bottom",
+          "required": false
+        },
+        "unit": {
+          "type": "enum",
+          "values": [
+            "um",
+            "mm"
+          ],
+          "default": "um",
+          "required": false
+        }
+      }
+    }
+  }
+}

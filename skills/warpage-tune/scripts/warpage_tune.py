@@ -46,9 +46,30 @@ for _p in (SCRIPTS_DIR, REPO_ROOT, ATOMS_SCRIPTS_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from ai_controller.ansys_client import Ansys2020BridgeClient
+try:
+    from ai_controller.ansys_client import Ansys2020BridgeClient
+except ImportError:
+    class Ansys2020BridgeClient:  # type: ignore[no-redef]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("ai_controller.ansys_client not found; set AI_STCO_REPO_ROOT or pass --mock.")
+
 import interrupt_ledger as IL
-import metrics_atoms as M
+import mock_bridge as MB
+import session as TS
+
+try:
+    import metrics_atoms as M
+except ImportError:
+    class _FallbackMetrics:
+        @staticmethod
+        def ppm_to_per_c(ppm: float) -> tuple[float, Optional[str]]:
+            val = float(ppm)
+            if abs(val) > 0.0 and abs(val) < 1e-2:
+                raise ValueError(f"CTE value {val} appears to be in 1/C rather than ppm/C.")
+            warn = f"Unusually large CTE {val} ppm/C" if abs(val) > 250.0 else None
+            return val * 1.0e-6, warn
+
+    M = _FallbackMetrics()  # type: ignore[assignment]
 
 VALID_STOP_AT = (
     "next",
@@ -132,8 +153,8 @@ def cmd_set_cte(
 
 
 def cmd_set_cores(run_dir: str, cores: int, leg: Optional[str] = None) -> Dict[str, Any]:
-    if int(cores) < 1:
-        raise ValueError(f"cores must be >= 1, got {cores}")
+    if int(cores) < 1 or int(cores) > 12:
+        raise ValueError(f"cores must be in 1..12, got {cores}")
     entry = IL.append_interrupt(
         run_dir,
         op="set_cores",
@@ -145,12 +166,13 @@ def cmd_set_cores(run_dir: str, cores: int, leg: Optional[str] = None) -> Dict[s
     return {"ledger_entry": entry}
 
 
-def cmd_set_env_temp(run_dir: str, tref_c: float, leg: Optional[str] = None) -> Dict[str, Any]:
+def cmd_set_env_temp(run_dir: str, temp_c: float, leg: Optional[str] = None) -> Dict[str, Any]:
+    """Set thermal load environment temperature temp_c (NEVER Tref)."""
     entry = IL.append_interrupt(
         run_dir,
         op="set_env_temp",
         target={"leg": leg},
-        value={"tref_c": float(tref_c)},
+        value={"temp_c": float(temp_c)},
         applied_to_bridge=False,
     )
     return {"ledger_entry": entry}
@@ -228,16 +250,17 @@ def _self_test() -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     raw = argv if argv is not None else sys.argv[1:]
-    if "--self-test" in raw or "self-test" in raw:
+    if "--self-test" in raw or "--selftest" in raw or "self-test" in raw:
         return _self_test()
 
-    parser = argparse.ArgumentParser(description="Live Workbench tuning & interrupt ledger CLI.")
+    parser = argparse.ArgumentParser(description="Live Workbench tuning & interrupt ledger CLI (19 commands + attach 3-tier gate).")
     parser.add_argument("--run-dir", required=True, help="Active run directory holding interrupts.jsonl and pause_request.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18080)
 
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("inspect")
+    sub.add_parser("commands", help="Print commands.json catalog.")
 
     p_gm = sub.add_parser("get-material")
     p_gm.add_argument("--material", required=True)
@@ -256,7 +279,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_cor.add_argument("--leg", default=None)
 
     p_tr = sub.add_parser("set-env-temp")
-    p_tr.add_argument("--tref-c", type=float, required=True)
+    p_tr.add_argument("--temp-c", type=float, required=True, help="Load environment temperature in C (NOT Tref).")
     p_tr.add_argument("--leg", default=None)
 
     p_ms = sub.add_parser("set-mesh-size")
@@ -273,9 +296,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("resume")
     sub.add_parser("history")
 
+    p_ex = sub.add_parser("exec", help="Execute any catalog command with before/after ledger recording.")
+    p_ex.add_argument("--id", dest="cmd_id", required=True)
+    p_ex.add_argument("--args", dest="args_json", default="{}")
+    p_ex.add_argument("--leg", default=None)
+    p_ex.add_argument("--mode", choices=["standalone", "attach"], default="attach")
+    p_ex.add_argument("--active-leg", default=None)
+    p_ex.add_argument("--source", choices=["user", "restore", "attach"], default="user")
+    p_ex.add_argument("--mock", action="store_true")
+
     args = parser.parse_args(raw)
     if args.cmd == "inspect":
         out = cmd_inspect(args.run_dir, args.host, args.port)
+    elif args.cmd == "commands":
+        out = TS.load_commands_catalog()
     elif args.cmd == "get-material":
         out = cmd_get_material(args.run_dir, args.material, args.system, args.host, args.port)
     elif args.cmd == "set-cte":
@@ -283,7 +317,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif args.cmd == "set-cores":
         out = cmd_set_cores(args.run_dir, args.cores, args.leg)
     elif args.cmd == "set-env-temp":
-        out = cmd_set_env_temp(args.run_dir, args.tref_c, args.leg)
+        out = cmd_set_env_temp(args.run_dir, args.temp_c, args.leg)
     elif args.cmd == "set-mesh-size":
         out = cmd_set_mesh_size(args.run_dir, args.element_size_mm, args.leg)
     elif args.cmd == "save":
@@ -294,6 +328,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         out = cmd_resume(args.run_dir)
     elif args.cmd == "history":
         out = {"entries": IL.read_all_interrupts(args.run_dir)}
+    elif args.cmd == "exec":
+        br = MB.MockTuneBridge() if args.mock else _client_or_default(None, args.host, args.port)
+        sess = TS.TuneSession(
+            session_dir=args.run_dir,
+            mode=args.mode,
+            bridge=br,
+            direct_dir=args.run_dir,
+            active_leg=args.active_leg or args.leg,
+        )
+        out = sess.exec_command(args.cmd_id, json.loads(args.args_json), leg=args.leg, source=args.source)
     else:
         raise ValueError(args.cmd)
 

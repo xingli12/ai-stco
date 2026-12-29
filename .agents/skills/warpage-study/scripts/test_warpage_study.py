@@ -21,10 +21,11 @@ if SCRIPTS_DIR not in sys.path:
 
 import calib_direct as CD
 import contract as C
-import interrupt_ledger as IL
 import orchestrator as O
 import report as R
 import statement as ST
+
+IL = CD.IL
 
 
 class TestWarpageStudy(unittest.TestCase):

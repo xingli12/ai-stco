@@ -46,7 +46,19 @@ for _p in (SCRIPTS_DIR, REPO_ROOT, ATOMS_SCRIPTS_DIR, TUNE_SCRIPTS_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import metrics_atoms as M
+try:
+    import metrics_atoms as M
+except ImportError:
+    class _FallbackMetricsContract:
+        @staticmethod
+        def validate_cte_ppm_input(val: float) -> Tuple[float, Optional[str]]:
+            v = float(val)
+            if abs(v) > 0.0 and abs(v) < 1e-2:
+                raise ValueError(f"CTE value {v} appears to be in 1/C rather than ppm/C.")
+            warn = f"Unusually large CTE {v} ppm/C" if abs(v) > 250.0 else None
+            return v, warn
+
+    M = _FallbackMetricsContract  # type: ignore[assignment]
 
 _FORBIDDEN_MEASURED_SOURCES = (
     "sim",

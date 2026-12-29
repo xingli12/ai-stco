@@ -31,9 +31,117 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 import contract as C
-import interrupt_ledger as IL
-import metrics_atoms as M
 import orchestrator as O
+
+try:
+    import interrupt_ledger as IL
+except ImportError:
+    class _FallbackIL:
+        LEDGER_FILENAME = "interrupts.jsonl"
+        _SCOPES = {
+            "set_cte": "cte",
+            "set_env_temp": "cte",
+            "set_mesh_size": "mesh",
+            "regen_mesh": "mesh",
+            "set_body_material": "prep",
+            "set_dd_scope": "post",
+        }
+
+        @classmethod
+        def invalidation_scope_for(cls, op: str) -> Optional[str]:
+            return cls._SCOPES.get(str(op))
+
+        @classmethod
+        def _path(cls, run_dir: str) -> str:
+            return os.path.join(os.path.abspath(run_dir), cls.LEDGER_FILENAME)
+
+        @classmethod
+        def read_all_interrupts(cls, run_dir: str) -> List[Dict[str, Any]]:
+            p = cls._path(run_dir)
+            if not os.path.isfile(p):
+                return []
+            out: List[Dict[str, Any]] = []
+            with open(p, "r", encoding="utf-8") as f:
+                for ln in f:
+                    if ln.strip():
+                        try:
+                            out.append(json.loads(ln))
+                        except json.JSONDecodeError:
+                            pass
+            return out
+
+        @classmethod
+        def read_interrupts_since(cls, run_dir: str, cursor_seq: int = 0) -> List[Dict[str, Any]]:
+            return [e for e in cls.read_all_interrupts(run_dir) if int(e.get("seq", 0)) > int(cursor_seq)]
+
+        @classmethod
+        def next_seq(cls, run_dir: str) -> int:
+            rows = cls.read_all_interrupts(run_dir)
+            return (max(int(r.get("seq", 0)) for r in rows) + 1) if rows else 1
+
+        @classmethod
+        def summarize_invalidation_scopes(cls, entries: List[Dict[str, Any]]) -> List[str]:
+            res: List[str] = []
+            for e in entries:
+                if e.get("is_math_write"):
+                    sc = e.get("invalidation_scope") or cls._SCOPES.get(str(e.get("op", "")))
+                    if sc and sc not in res:
+                        res.append(str(sc))
+            return res
+
+        @classmethod
+        def append_interrupt(
+            cls,
+            run_dir: str,
+            op: str,
+            target: Optional[Dict[str, Any]] = None,
+            value: Optional[Dict[str, Any]] = None,
+            applied_to_bridge: bool = False,
+            source: str = "cli",
+            note: str = "",
+        ) -> Dict[str, Any]:
+            os.makedirs(run_dir, exist_ok=True)
+            sc = cls._SCOPES.get(str(op))
+            entry = {
+                "seq": cls.next_seq(run_dir),
+                "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "op": str(op),
+                "is_math_write": sc is not None,
+                "invalidation_scope": sc,
+                "target": dict(target or {}),
+                "value": dict(value or {}),
+                "applied_to_bridge": bool(applied_to_bridge),
+                "source": str(source),
+            }
+            if note:
+                entry["note"] = str(note)
+            with open(cls._path(run_dir), "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            return entry
+
+    IL = _FallbackIL  # type: ignore[assignment]
+
+try:
+    import metrics_atoms as M
+except ImportError:
+    class _FallbackM:
+        @staticmethod
+        def validate_cte_ppm_input(ppm: float) -> Tuple[float, Optional[str]]:
+            v = float(ppm)
+            if abs(v) > 0.0 and abs(v) < 1e-2:
+                raise ValueError(f"CTE {v} looks like 1/C rather than ppm/C.")
+            return v, None
+
+        @staticmethod
+        def ppm_to_per_c(ppm: float) -> Tuple[float, Optional[str]]:
+            v, w = _FallbackM.validate_cte_ppm_input(ppm)
+            return v * 1e-6, w
+
+        @staticmethod
+        def per_c_to_ppm(per_c: float) -> float:
+            return float(per_c) * 1e6
+
+    M = _FallbackM  # type: ignore[assignment]
 
 MAX_ROUND_RETRIES = 2
 
@@ -706,6 +814,89 @@ def _self_test() -> int:
     return 0
 
 
+def main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+
+    raw = argv if argv is not None else sys.argv[1:]
+    if "--self-test" in raw or "self-test" in raw:
+        return _self_test()
+
+    parser = argparse.ArgumentParser(description="Run direct CTE calibration + gated DOE study (live or --mock).")
+    parser.add_argument("--project", required=True, help="Study project directory.")
+    parser.add_argument("--config", required=True, help="Direct study config JSON.")
+    parser.add_argument("--mock", action="store_true", help="Zero-license offline mock execution.")
+    parser.add_argument("--force-doe", action="store_true", help="Explicitly force DOE even if calibration did not converge.")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=18080)
+    args = parser.parse_args(raw)
+
+    direct_cfg = _read_json(args.config)
+    if args.mock:
+        cte_state: Dict[Tuple[str, float], float] = {}
+
+        def _mock_set_cte(mat: str, temp_c: float, cte_ppm: float) -> None:
+            cte_state[(mat, float(temp_c))] = float(cte_ppm)
+
+        def _mock_snap(mat: str) -> Dict[str, Any]:
+            rows = [{"temp_c": t, "cte_per_c": v * 1e-6} for (m, t), v in cte_state.items() if m == mat]
+            return {"material_name": mat, "tref_c": 175.0, "secant_cte_table": rows}
+
+        def _mock_solve(leg: str, temp_c: float, mat: str, cte_ppm: float, ridx: int, prep: bool, out_dir: str) -> Dict[str, Any]:
+            uz = 18.0 + 0.72 * float(cte_ppm) if temp_c < 100.0 else 4.0 + 0.33 * float(cte_ppm)
+            return {"status": "PASS", "uz_range_um": round(uz, 4), "signed_bow_um": round(-0.85 * uz, 4), "mesh_nodes": 3339}
+
+        summary = run_direct_study(
+            project_dir=args.project,
+            direct_cfg=direct_cfg,
+            solve_fn=_mock_solve,
+            ed_set_cte_fn=_mock_set_cte,
+            ed_snapshot_fn=_mock_snap,
+            save_project_fn=lambda: True,
+            force_doe=args.force_doe,
+        )
+        summary["data_status"] = "MOCK"
+        _write_json(os.path.join(args.project, "03_runs", "direct", "summary.json"), summary)
+    else:
+        from ai_controller.ansys_client import Ansys2020BridgeClient
+
+        client = Ansys2020BridgeClient(host=args.host, port=args.port, timeout=900.0)
+        sys_map: Dict[str, str] = dict(direct_cfg.get("system_map") or {})
+        head_sys = str(direct_cfg.get("chain_head") or next(iter(sys_map.values()), "SYS"))
+
+        def _live_set_cte(mat: str, temp_c: float, cte_ppm: float) -> None:
+            client.ed_set_cte_point(material_name=mat, temp_c=temp_c, cte_per_c=float(cte_ppm) * 1e-6, system_name=head_sys)
+
+        def _live_snap(mat: str) -> Dict[str, Any]:
+            return client.ed_get_material_snapshot(material_name=mat, system_name=head_sys)
+
+        def _live_refresh() -> None:
+            for sname in sys_map.values():
+                client.sync_and_open_mechanical(system_name=sname)
+
+        def _live_save() -> bool:
+            res = client.save_project(overwrite=True)
+            return bool(res.get("saved", True))
+
+        def _live_solve(leg: str, temp_c: float, mat: str, cte_ppm: float, ridx: int, prep: bool, out_dir: str) -> Dict[str, Any]:
+            raise RuntimeError(
+                f"Live solve adapter requires a geometry/plan binding for leg='{leg}', temp={temp_c}C; "
+                "pass custom solve_fn or wire warpage_pipeline.execute_warpage_plan."
+            )
+
+        summary = run_direct_study(
+            project_dir=args.project,
+            direct_cfg=direct_cfg,
+            solve_fn=_live_solve,
+            ed_set_cte_fn=_live_set_cte,
+            ed_snapshot_fn=_live_snap,
+            save_project_fn=_live_save,
+            force_doe=args.force_doe,
+            ed_refresh_fn=_live_refresh,
+        )
+
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
 if __name__ == "__main__":
-    if "--self-test" in sys.argv or "self-test" in sys.argv:
-        sys.exit(_self_test())
+    sys.exit(main())

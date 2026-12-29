@@ -33,8 +33,17 @@ class RunMonitorController:
     def run_log_path(self) -> str:
         return os.path.join(self.direct_dir, "run_log.txt")
 
+    def list_waiting_slot_flags(self) -> List[str]:
+        """Detect single-run warpage-atoms waiting_<slot>.flag files in direct_dir."""
+        if not os.path.isdir(self.direct_dir):
+            return []
+        return sorted(
+            fn for fn in os.listdir(self.direct_dir)
+            if fn.startswith("waiting_") and fn.endswith(".flag")
+        )
+
     def is_paused(self) -> bool:
-        return os.path.exists(self.pause_request_path)
+        return os.path.exists(self.pause_request_path) or bool(self.list_waiting_slot_flags())
 
     def click_pause(self, stop_at: str = "next", leg: Optional[str] = None) -> Dict[str, Any]:
         os.makedirs(self.direct_dir, exist_ok=True)
@@ -46,10 +55,17 @@ class RunMonitorController:
         return payload
 
     def click_resume(self) -> bool:
+        resumed = False
         if os.path.exists(self.pause_request_path):
             os.remove(self.pause_request_path)
-            return True
-        return False
+            resumed = True
+        for wf in self.list_waiting_slot_flags():
+            slot = wf[len("waiting_"):-len(".flag")]
+            cf = os.path.join(self.direct_dir, f"continue_{slot}.flag")
+            with open(cf, "w", encoding="utf-8") as f:
+                f.write("CONTINUE\n")
+            resumed = True
+        return resumed
 
     def read_snapshot(self, max_lines: int = 16) -> Dict[str, Any]:
         lines: List[str] = []

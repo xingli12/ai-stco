@@ -1242,10 +1242,113 @@ def tool_exec_custom_script(params):
         raise ValueError("Unsupported target: " + str(target))
 
 
+_BRIDGE_LOG_EVENTS = []
+_LAST_ACTION = "init"
+
+
+def tool_get_status(params):
+    systems = list(GetAllSystems())
+    return {
+        "running": bool(_SERVER_RUNNING),
+        "port": BRIDGE_PORT,
+        "pid": System.Diagnostics.Process.GetCurrentProcess().Id,
+        "last_action": _LAST_ACTION,
+        "system_count": len(systems),
+        "recent_events": list(_BRIDGE_LOG_EVENTS[-20:]),
+    }
+
+
+def tool_log_event(params):
+    msg = str(params.get("message", ""))
+    level = str(params.get("level", "INFO")).upper()
+    log_path = params.get("log_path")
+    ts = System.DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+    line = "{0} | {1} | {2}".format(ts, level, msg)
+    _BRIDGE_LOG_EVENTS.append(line)
+    if len(_BRIDGE_LOG_EVENTS) > 200:
+        del _BRIDGE_LOG_EVENTS[:-200]
+    if log_path:
+        try:
+            parent = os.path.dirname(str(log_path))
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent)
+            with open(str(log_path), "a") as lf:
+                lf.write(line + "\n")
+        except Exception:
+            pass
+    return {"logged": True, "line": line}
+
+
+def tool_close_spaceclaim(params):
+    sys_name = params.get("system_name")
+    closed = []
+    targets = [GetSystem(Name=sys_name)] if sys_name else list(GetAllSystems())
+    for s in targets:
+        if s is None:
+            continue
+        try:
+            g = s.GetContainer(ComponentName="Geometry")
+            if g is not None and hasattr(g, "Exit"):
+                g.Exit()
+                closed.append(str(s.Name))
+        except Exception:
+            pass
+    return {"closed_spaceclaim_systems": closed}
+
+
+def tool_close_project(params):
+    save_first = bool(params.get("save_before_close", True))
+    wbpj_path = params.get("wbpj_path")
+    saved = False
+    if save_first:
+        try:
+            if wbpj_path:
+                Save(FilePath=str(wbpj_path), Overwrite=True)
+            else:
+                Save(Overwrite=True)
+            saved = True
+        except Exception:
+            saved = False
+    for s in list(GetAllSystems()):
+        try:
+            m = s.GetContainer(ComponentName="Model")
+            if m is not None and hasattr(m, "Exit"):
+                m.Exit(SaveDatabase=save_first)
+        except Exception:
+            pass
+    return {"closed": True, "saved_before_close": saved}
+
+
+def tool_shutdown(params):
+    global _SERVER_RUNNING
+    save_first = bool(params.get("save_before_close", False))
+    wbpj_path = params.get("wbpj_path")
+    if save_first:
+        tool_close_project({"save_before_close": True, "wbpj_path": wbpj_path})
+    _SERVER_RUNNING = False
+    try:
+        if _TCP_LISTENER is not None:
+            _TCP_LISTENER.Stop()
+    except Exception:
+        pass
+    try:
+        if _HUD_FORM is not None and not _HUD_FORM.IsDisposed:
+            _HUD_FORM.Close()
+    except Exception:
+        pass
+    return {"shutdown_initiated": True, "saved_before_close": save_first}
+
+
 ACTION_HANDLERS = {
     "ping": tool_ping,
+    "get_status": tool_get_status,
+    "log_event": tool_log_event,
     "inspect_project": tool_inspect_project,
     "open_project": tool_open_project,
+    "open_wbpj": tool_open_project,
+    "close_project": tool_close_project,
+    "close_spaceclaim": tool_close_spaceclaim,
+    "shutdown": tool_shutdown,
     "save_project": tool_save_project,
     "reset_project": tool_reset_project,
     "create_static_structural": tool_create_static_structural,

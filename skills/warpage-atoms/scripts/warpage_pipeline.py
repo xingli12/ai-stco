@@ -54,7 +54,17 @@ for _p in (SCRIPTS_DIR, REPO_ROOT):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from ai_controller.ansys_client import Ansys2020BridgeClient, AnsysBridgeError
+try:
+    from ai_controller.ansys_client import Ansys2020BridgeClient, AnsysBridgeError
+except ImportError:
+    class AnsysBridgeError(RuntimeError):  # type: ignore[no-redef]
+        pass
+
+    class Ansys2020BridgeClient:  # type: ignore[no-redef]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise AnsysBridgeError(
+                "ai_controller.ansys_client not found; set AI_STCO_REPO_ROOT or run with --mock."
+            )
 import metrics_atoms as M
 import slot_bundler as SB
 import viewer_3d as V3D
@@ -639,25 +649,152 @@ def execute_warpage_plan(
     return EXIT_OK if overall_status == "PASS" else EXIT_MODEL_AUDIT_FAIL
 
 
+def write_ai_context(out_dir: str, slot: str, error: str, suggestions: Optional[List[str]] = None) -> str:
+    """Write structured ai_context.json alongside fail_diag.json for user/agent triage."""
+    payload = {
+        "failed_slot": slot,
+        "error": error,
+        "recommended_actions": suggestions or [
+            "Inspect fail_diag.json and Mechanical log.",
+            "Adjust parameters (cores/mesh/CTE) and re-run in a new immutable run directory, or take over in GUI.",
+        ],
+        "timestamp_utc": _utc_now_iso(),
+    }
+    path = os.path.join(out_dir, "ai_context.json")
+    _write_json(path, payload)
+    return path
+
+
+def wait_for_slot_continue(
+    out_dir: str,
+    slot_name: str,
+    auto: bool = True,
+    mandatory: bool = False,
+    wait_fn: Optional[Any] = None,
+    poll_sec: float = 0.5,
+) -> Dict[str, Any]:
+    """
+    Human-in-the-loop slot pause gate:
+    - When mandatory=True (e.g. geometry), NEVER skipped by --auto.
+    - Writes waiting_<slot>.flag and waits until continue_<slot>.flag appears (or wait_fn creates it).
+    """
+    if auto and not mandatory:
+        return {"paused": False, "slot": slot_name}
+    wait_flag = os.path.join(out_dir, f"waiting_{slot_name}.flag")
+    cont_flag = os.path.join(out_dir, f"continue_{slot_name}.flag")
+    with open(wait_flag, "w", encoding="utf-8") as wf:
+        json.dump({"slot": slot_name, "mandatory": mandatory, "ts": _utc_now_iso()}, wf)
+    if wait_fn is not None:
+        wait_fn(wait_flag, cont_flag)
+    else:
+        while not os.path.isfile(cont_flag):
+            time.sleep(poll_sec)
+    try:
+        os.remove(wait_flag)
+    except OSError:
+        pass
+    return {"paused": True, "slot": slot_name, "continued_via": cont_flag}
+
+
+def apply_materials_spec(plan: Dict[str, Any], spec_path: str) -> Dict[str, Any]:
+    """Merge --materials-spec JSON ({name: {E, nu, cte, density}}) idempotently into plan.materials."""
+    with open(spec_path, "r", encoding="utf-8") as f:
+        spec = json.load(f)
+    if not isinstance(spec, dict):
+        raise ValueError("--materials-spec JSON must be a mapping {material_name: {E, nu, cte, density}}.")
+    mats = plan.setdefault("materials", {})
+    defs: List[Dict[str, Any]] = list(mats.get("definitions") or [])
+    by_name = {str(d.get("material_name")): d for d in defs}
+    tref = float(mats.get("tref_c", 175.0))
+    for name, props in spec.items():
+        if not isinstance(props, dict):
+            continue
+        e_pa = float(props.get("E", 1.0e10))
+        nu = float(props.get("nu", 0.3))
+        cte_raw = float(props.get("cte", 1.5e-5))
+        cte_ppm = cte_raw * 1e6 if abs(cte_raw) < 1e-2 else cte_raw
+        rho = float(props.get("density", 2000.0))
+        entry = {
+            "material_name": str(name),
+            "density_kg_m3": rho,
+            "tref_c": tref,
+            "temps_c": [25.0, 250.0],
+            "youngs_modulus_pa": [e_pa, e_pa],
+            "poissons_ratio": [nu, nu],
+            "secant_cte_ppm": [cte_ppm, cte_ppm],
+        }
+        by_name[str(name)] = entry
+    mats["definitions"] = list(by_name.values())
+    return plan
+
+
 def run_pipeline_cli(argv: Sequence[str]) -> int:
     if "--self-test" in argv or "self-test" in argv:
         return _self_test()
 
     parser = argparse.ArgumentParser(description="Execute single-run or cropped-slot SIP warpage pipeline.")
-    parser.add_argument("--atoms-plan", required=True, help="Path to atoms_plan JSON.")
-    parser.add_argument("--out-dir", required=True, help="Immutable output directory for this solve.")
+    parser.add_argument("--atoms-plan", default=None, help="Path to atoms_plan JSON (defaults to built-in sample if omitted).")
+    parser.add_argument("--out-dir", "--run-dir", dest="out_dir", required=True, help="Immutable ASCII output directory for this solve.")
+    parser.add_argument("--mode", choices=["template", "scratch", "buddy", "bridge"], default="bridge", help="Execution lifecycle mode.")
+    parser.add_argument("--anf", default=None, help="Optional External Data .anf file path.")
+    parser.add_argument("--scdoc", default=None, help="Optional SpaceClaim .scdoc geometry file path.")
+    parser.add_argument("--materials-spec", default=None, help="Optional JSON file overriding/ensuring materials.")
     parser.add_argument("--slots", default="", help="Optional comma-separated subset of slots (e.g. import_trace,settings,solve,results).")
     parser.add_argument("--mock", action="store_true", help="Run zero-license deterministic mock simulation.")
-    parser.add_argument("--allow-safe-core-fallback", action="store_true", help="Allow 1 retry at 4 cores if HPC parallel core license limit is hit.")
+    parser.add_argument("--auto", dest="auto", action="store_true", default=True, help="Skip optional slot pauses (default).")
+    parser.add_argument("--no-auto", dest="auto", action="store_false", help="Pause at interactive slots using waiting_<slot>.flag.")
+    parser.add_argument("--autofix", choices=["off", "on"], default="off", help="Allow 1 safe retry (4-core fallback) on HPC license limit.")
+    parser.add_argument("--allow-safe-core-fallback", action="store_true", help="Alias for --autofix on.")
+    parser.add_argument("--channel", choices=["bridge", "ws"], default="bridge", help="Mechanical command channel (bridge default; ws reserved).")
+    parser.add_argument("--dd-scope", choices=["bottom", "top", "all"], default=None, help="Override measurement surface / diagnostic scope.")
+    parser.add_argument("--unit", choices=["um", "mm"], default="um", help="Display unit (internal contract always stores um).")
+    parser.add_argument("--mesh-element-size", type=float, default=None, help="Override mesh element size (mm).")
+    parser.add_argument("--mesh-element-order", choices=["linear", "quadratic"], default=None, help="Override mesh element order.")
+    parser.add_argument("--cores", type=int, default=None, help="Solver CPU cores (1..12).")
     parser.add_argument("--host", default="127.0.0.1", help="Ansys Workbench Bridge host.")
-    parser.add_argument("--port", type=int, default=18080, help="Ansys Workbench Bridge TCP port.")
+    parser.add_argument("--port", "--bridge-port", dest="port", default="18080", help="Bridge TCP port or 'auto'.")
     args = parser.parse_args(list(argv))
 
-    with open(args.atoms_plan, "r", encoding="utf-8") as f:
-        raw_plan = json.load(f)
+    try:
+        str(args.out_dir).encode("ascii")
+    except UnicodeEncodeError:
+        sys.stderr.write(f"[FAIL] out_dir must be pure ASCII to avoid IronPython encoding corruption: {args.out_dir}\n")
+        return EXIT_CONTRACT_ERROR
+
+    if args.atoms_plan:
+        with open(args.atoms_plan, "r", encoding="utf-8") as f:
+            raw_plan = json.load(f)
+    else:
+        raw_plan = load_default_plan()
+
+    if args.materials_spec:
+        apply_materials_spec(raw_plan, args.materials_spec)
+    if args.anf:
+        raw_plan.setdefault("geometry", {})["anf_path"] = args.anf
+    if args.scdoc:
+        raw_plan.setdefault("geometry", {})["geometry_file"] = args.scdoc
+    if args.mesh_element_size is not None:
+        raw_plan.setdefault("mesh", {})["element_size_mm"] = float(args.mesh_element_size)
+    if args.mesh_element_order is not None:
+        raw_plan.setdefault("mesh", {})["element_order"] = args.mesh_element_order
+    if args.cores is not None:
+        if args.cores < 1 or args.cores > 12:
+            sys.stderr.write(f"[FAIL] --cores must be in 1..12, got {args.cores}\n")
+            return EXIT_CONTRACT_ERROR
+        raw_plan.setdefault("solve", {})["cores"] = int(args.cores)
+    if args.dd_scope in ("bottom", "top"):
+        raw_plan.setdefault("results", {})["measure_surface"] = args.dd_scope
+    raw_plan.setdefault("solve", {})["channel"] = args.channel
+    raw_plan.setdefault("lifecycle", {})["mode"] = args.mode
 
     override_slots = [s.strip() for s in args.slots.split(",") if s.strip()] if args.slots.strip() else None
-    allow_fb = True if args.allow_safe_core_fallback else None
+    allow_fb = True if (args.allow_safe_core_fallback or args.autofix == "on") else None
+    if str(args.port).strip().lower() == "auto":
+        import wb_lifecycle as WBL
+        resolved_port = WBL.find_free_bridge_port()
+    else:
+        resolved_port = int(args.port)
+
     return execute_warpage_plan(
         raw_plan=raw_plan,
         out_dir=args.out_dir,
@@ -665,7 +802,7 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
         override_slots=override_slots,
         allow_safe_core_fallback=allow_fb,
         host=args.host,
-        port=args.port,
+        port=resolved_port,
     )
 
 

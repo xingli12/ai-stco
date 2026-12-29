@@ -1,0 +1,170 @@
+{
+  "schema_version": "1.0",
+  "temperature_rules": {
+    "env_temp": "工况载荷温度 temp_c（如 25℃ / 250℃），由 set_env_temp 控制。",
+    "cte_temp_point": "材料割线 CTE 表的温度行（如 25℃ 行的 CTE），由 set_cte 的 temp_c 控制。",
+    "tref_c": "无应力参考温度（如 175℃），warpage-tune 严禁修改；如需修改必须停下走项目配置重跑标定。"
+  },
+  "commands": {
+    "session_status": {
+      "aliases": ["状态", "当前状态", "看状态", "inspect"],
+      "channel": "bridge",
+      "attach_tier": "always",
+      "invalidation_scope": null,
+      "read_only": true,
+      "cascade_hint": "只读，不影响当前标定或求解。"
+    },
+    "list_materials": {
+      "aliases": ["材料列表", "有哪些材料", "看材料"],
+      "channel": "bridge",
+      "attach_tier": "always",
+      "invalidation_scope": null,
+      "read_only": true,
+      "cascade_hint": "只读。"
+    },
+    "get_cte_table": {
+      "aliases": ["查CTE", "看CTE", "材料参数", "get-material"],
+      "channel": "bridge",
+      "attach_tier": "always",
+      "invalidation_scope": null,
+      "read_only": true,
+      "cascade_hint": "只读，回读同时显示 ppm/℃ 与 1/℃。"
+    },
+    "set_cte": {
+      "aliases": ["改CTE", "调CTE", "设置CTE"],
+      "channel": "bridge",
+      "attach_tier": "always",
+      "invalidation_scope": "cte",
+      "read_only": false,
+      "params": {"material_name": "str", "temp_c": "float", "cte_ppm": "float"},
+      "cascade_hint": "数学写：修改后需 WB 侧 Model.Refresh() 并重新求解才生效；在飞轮次将触发重跑。"
+    },
+    "switch_leg": {
+      "aliases": ["切leg", "切换系统", "换leg"],
+      "channel": "session",
+      "attach_tier": "forbidden",
+      "invalidation_scope": null,
+      "read_only": false,
+      "cascade_hint": "attach 模式下严禁切换 leg（避免无头双开 Mechanical）。"
+    },
+    "set_env_temp": {
+      "aliases": ["改环境温度", "改工况温度", "改载荷温度"],
+      "channel": "mech",
+      "attach_tier": "paused_only",
+      "invalidation_scope": "cte",
+      "read_only": false,
+      "params": {"temp_c": "float"},
+      "disambiguation": "仅修改工况载荷温度 temp_c，严禁与 Tref 或 CTE 表温度点混用。",
+      "cascade_hint": "数学写：需重新求解。"
+    },
+    "set_cores": {
+      "aliases": ["改核数", "降核", "核数"],
+      "channel": "mech",
+      "attach_tier": "paused_only",
+      "invalidation_scope": null,
+      "read_only": false,
+      "params": {"cores": "int(1..12)"},
+      "cascade_hint": "非数学写：不失效标定轮，下一 settings 门生效，上限 12 核。"
+    },
+    "set_dd_scope": {
+      "aliases": ["改测量面", "底面", "顶面", "改scope"],
+      "channel": "mech",
+      "attach_tier": "paused_only",
+      "invalidation_scope": "post",
+      "read_only": false,
+      "params": {"scope": "bottom|top|all"},
+      "cascade_hint": "后处理范围变更：需重抽 results。"
+    },
+    "set_body_material": {
+      "aliases": ["改体材料", "重新赋材", "赋材料"],
+      "channel": "mech",
+      "attach_tier": "paused_only",
+      "invalidation_scope": "prep",
+      "read_only": false,
+      "params": {"body_name": "str", "material_name": "str"},
+      "cascade_hint": "前处理变更：清空 _prepped_legs，需重新准备与求解。"
+    },
+    "set_mesh_size": {
+      "aliases": ["改网格尺寸", "加密网格", "网格大小"],
+      "channel": "mech",
+      "attach_tier": "paused_only",
+      "invalidation_scope": "mesh",
+      "read_only": false,
+      "params": {"element_size_mm": "float(0.05..5.0)"},
+      "disambiguation": "默认单位 mm，输入如 40um 自动换算 0.04mm 并回读确认。",
+      "cascade_hint": "网格变更：清空 _prepped_legs，需重画网格并重新求解。"
+    },
+    "regen_mesh": {
+      "aliases": ["重画网格", "重新生成网格"],
+      "channel": "mech",
+      "attach_tier": "paused_only",
+      "invalidation_scope": "mesh",
+      "read_only": false,
+      "cascade_hint": "网格变更：清空 _prepped_legs，需重新求解。"
+    },
+    "solve": {
+      "aliases": ["求解", "重算"],
+      "channel": "mech",
+      "attach_tier": "forbidden",
+      "invalidation_scope": null,
+      "read_only": false,
+      "cascade_hint": "attach 模式下严禁手动触发求解（由主线调度）。"
+    },
+    "read_result": {
+      "aliases": ["读结果", "看翘曲", "看UZ"],
+      "channel": "mech",
+      "attach_tier": "forbidden",
+      "invalidation_scope": null,
+      "read_only": true,
+      "cascade_hint": "attach 模式下禁止抢占 Mechanical 读结果。"
+    },
+    "save_mech": {
+      "aliases": ["保存Mechanical", "存模型"],
+      "channel": "mech",
+      "attach_tier": "always",
+      "invalidation_scope": null,
+      "read_only": false,
+      "cascade_hint": "无数学影响。"
+    },
+    "save_wbpj": {
+      "aliases": ["保存工程", "存wbpj", "save"],
+      "channel": "bridge",
+      "attach_tier": "always",
+      "invalidation_scope": null,
+      "read_only": false,
+      "cascade_hint": "将当前内存态落盘，避免未保存关窗卡死。"
+    },
+    "open_wbpj": {
+      "aliases": ["打开工程", "加载wbpj"],
+      "channel": "bridge",
+      "attach_tier": "forbidden",
+      "invalidation_scope": null,
+      "read_only": false,
+      "cascade_hint": "attach 模式下禁止重开工程。"
+    },
+    "close_wbpj": {
+      "aliases": ["关闭工程", "关wbpj"],
+      "channel": "bridge",
+      "attach_tier": "forbidden",
+      "invalidation_scope": null,
+      "read_only": false,
+      "cascade_hint": "attach 模式下禁止关闭主线工程；standalone 关闭必须走 close 协议先恢复再保存。"
+    },
+    "get_env_temp": {
+      "aliases": ["查环境温度", "当前温度"],
+      "channel": "mech",
+      "attach_tier": "always",
+      "invalidation_scope": null,
+      "read_only": true,
+      "cascade_hint": "只读探针（attach 模式仅允许作用于当前已开 leg）。"
+    },
+    "get_mesh_info": {
+      "aliases": ["查网格", "网格节点数", "看网格"],
+      "channel": "mech",
+      "attach_tier": "always",
+      "invalidation_scope": null,
+      "read_only": true,
+      "cascade_hint": "只读探针（attach 模式仅允许作用于当前已开 leg）。"
+    }
+  }
+}

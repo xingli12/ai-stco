@@ -3,56 +3,16 @@ name: warpage-atoms
 description: Use when running a single Ansys 2020 R2 package warpage simulation, switching thermal load temperatures on an existing mesh, expanding warpage case plans, or extracting single-surface directional Z warpage and quarter-symmetry signed bow metrics without multi-round calibration or batch DOE orchestration.
 ---
 
-# Package Warpage Single-Run Atomic Pipeline (`warpage-atoms`)
+# warpage-atoms：单次封装翘曲原子流水线（中文交互协议）
 
-## Overview
+## 核心红线与口径
+1. **单测量面为主口径**：主指标一律取单测量面（默认 `dd_scope=bottom`，最大面积底面；1/4 对称外角内缩 5% 全尺寸 = `0.90*Hx, 0.90*Hy`）的 `UZ max - min` 与 `signed_bow = uz_center - uz_outer_corner`；全模型极值仅作诊断参考（3D WebGL 云图图例已显式区隔）。
+2. **禁止 `Model.RefreshMaterials()`**：本机 Ansys 2020 R2 实测确认该函数会冻死 Mechanical UI / 挂死 SendCommand；改材料后只在 Workbench 侧执行 `Model.Refresh()`。
+3. **路径与核数纪律**：`--out-dir` / `--run-dir` 必须为纯 ASCII 不可变目录（防 IronPython 注入乱码与静默覆盖）；核数上限 `12`（默认 `4`）；单 run 独占桥端口（`--bridge-port auto` 自动跳过监听与 `WinError 10013` 端口）；绝不关闭无关 Ansys 进程或弹窗。
+4. **通道与暂停**：主通道默认同步 `bridge`（已实测稳定），保留 `--channel ws` 可选接口；支持 `--auto`/`--no-auto` 与 `waiting_<slot>.flag` / `continue_<slot>.flag`（强制几何暂停 `continue_geometry.flag` 不受 `--auto` 跳过），失败冻结产出 `fail_diag.json` + `ai_context.json`，`--autofix on` 仅允许 4 核安全重试一次。
 
-Executes a deterministic, fail-closed single package warpage simulation on Ansys Workbench/Mechanical 2020 R2 over the `:18080` non-blocking bridge (or `--mock` zero-license offline mode).
-
-**Violation of the letter of these rules is violation of their spirit.**
-
-## Hard Rules & Red Lines
-
-| Baseline Rationalization / Trap | Mandatory Rule |
-|---|---|
-| "Call `Model.RefreshMaterials()` in Mechanical after editing ED" | **FORBIDDEN.** `Materials.RefreshMaterials()` / `Model.RefreshMaterials()` freezes Mechanical 2020 R2 GUI. Sync materials ONLY on the Workbench side via `model_comp.Refresh()` (`sync_and_open_mechanical`). |
-| "Pass `1.4e-5` (`1/℃`) directly in plans or CLI when user says CTE is `14`" | **External CTE unit is strictly `ppm/℃` (`14.0`).** Raw `1/℃` magnitudes (`0 < \|val\| < 0.01`) are rejected by preflight. Conversion `× 1e-6 → 1/℃` happens ONLY at the Ansys ED write boundary. |
-| "Use 2 load steps for 30℃ and 260℃, or call `AddThermalCondition()` again" | **1 load step per run, independently starting from `Tref` (default `175 ℃`).** `import_trace` enforces **exactly 1** `ThermalCondition` (re-values first, deletes extras; any delete failure aborts—never `except: pass`). |
-| "Scope Directional Deformation Z to `All Bodies` or use `Total Deformation`" | **Primary warpage is `UZ max - min` (`AI_DDZ_Surface`) on a single exterior `measure_surface` (`bottom` or `top`).** `All Bodies` (`AI_DDZ_All`) mixes thickness expansion/edge singularities and is diagnostic-only. |
-| "On a 1/4 model `[0..Hx, 0..Hy]`, 5% inset corner is `(0.95*Hx, 0.95*Hy)`" | **Wrong by 2×.** `Hx = L_full / 2`, so 5% inset of full package `L_full` is **`10%` of `Hx`**: outer corner is `(x0 + 0.90*Hx, y0 + 0.90*Hy)`, `signed_bow = uz(center) - uz(outer_corner)`. Always use `metrics_atoms.compute_surface_metrics(..., quarter_symmetry=True)`. |
-| "Sleep and retry in a loop if license is busy or solver fails" | **NEVER poll licenses or blind-retry.** License busy exits immediately with `BLOCKED_LICENSE` (code `5`). Solver failure writes `fail_diag.json` and stops (code `4`); ONLY explicit `--allow-safe-core-fallback` may retry once at `4` cores on HPC parallel core exhaustion (recording `autofix_note.json`). |
-
-## Quick Reference: Commands & Slots
-
-```powershell
-# 1. Validate cases spec & expand into per-case atoms_plan JSON files
-python skills/warpage-atoms/scripts/cases_build.py --cases <cases.json> --out-dir <plans_dir>
-
-# 2. Full 6-slot single solve (real Ansys Bridge on :18080, or add --mock for zero-license check)
-python skills/warpage-atoms/scripts/warpage_pipeline.py --atoms-plan <plan.json> --out-dir <immutable_run_dir>
-
-# 3. Mesh-reused temperature switch solve (skips ed_materials and mesh)
-python skills/warpage-atoms/scripts/warpage_pipeline.py --atoms-plan <plan_T260.json> --out-dir <new_run_dir> `
-  --slots import_trace,settings,solve,results
-
-# 4. Quality gate & workspace sync (mandatory after any script/template edit)
-python skills/warpage-atoms/scripts/sync_install.py
-```
-
-| Slot | Responsibility |
-|---|---|
-| `ed_materials` | Upsert temperature-dependent `E(T)`, `ν(T)`, `Tref`, `Secant CTE(T)` in WB ED + WB-side `Model.Refresh()` |
-| `import_trace` | `NumberOfSteps=1`, `EnvironmentTemperature=Tref`, weak springs, 1/4 `NS_SymX`/`NS_SymY` frictionless supports, 4-state material readback audit, single `ThermalCondition` |
-| `mesh` | Suppress non-solid bodies, apply element size/order, `GenerateMesh()`, record node/element fingerprint |
-| `settings` | Set `StandardNMM` (`mm`) unit system and solver CPU core count |
-| `solve` | Attach `AI_DDZ_Surface` (`bottom`/`top`) + diagnostic `AI_DDZ_All`, run `Solve(True)` |
-| `results` | Write `surface_nodes.json`, `warpage_mesh_3d.json`, **offline WebGL interactive `warpage_3d.html`**, **ParaView `warpage_3d.vtu`**, **Mechanical viewport PNGs (`views/contour_iso.png`, `contour_top.png`, `contour_bottom.png`)**, `result.json`, weak-spring Z-reaction check, and zero-warpage guard (`\|temp - tref\| > 1e-6` and `uz_range_um >= 1e-3 μm`) |
-
-## Exit Codes (`warpage_pipeline.py`)
-
-- `0`: Explicit `PASS` (verified materials + healthy solve)
-- `2`: Input contract violation (`1/℃` passed as `ppm/℃`, `temp == tref`, or `--out-dir` already contains `result.json`)
-- `3`: Fail-closed model/health audit rejection (`MATERIAL_MISMATCH`, `MATERIAL_UNVERIFIED`, `ZERO_OR_NOISE_WARPAGE`, `LOAD_STACK_OR_MISSING`)
-- `4`: Solver/slot error (`fail_diag.json` written, no silent retry)
-- `5`: `BLOCKED_LICENSE` (halted immediately, zero retries)
-- `6`: Workbench TCP Bridge (`:18080`) unreachable
+## 口述参数卡与 Preflight 工作流
+1. **查原子目录**：读取 `atoms/registry.json`（由 `scripts/gen_registry.py` 生成，禁手改），向用户展示参数卡（如 `element_size_mm 默认 0.4（范围 0.05–5.0）`、`cores 默认 4（1–12）`）。
+2. **回读确认**：对用户口述参数（如 `mesh-res=3`、`40um=0.04mm`、`CTE=13.5 ppm/℃`）进行量级换算与回读确认。
+3. **Preflight 拒止**：执行 `python -X utf8 scripts/atom_runner.py --plan plan.json --run-dir <dir> --dry-run`，拦截未知原子、越界参数、乱序插槽、对象句柄及非 ASCII 参数。
+4. **执行与产物**：运行 `warpage_pipeline.py --atoms-plan ... --out-dir ... [--mock]`，自动产出 `result.json`、`warpage_3d.html`（离线 WebGL，含 XYZ 坐标轴、Max/Min 标点、Z 轴爆炸图）、`warpage_3d.vtu` 与 4 视角 Mechanical PNG。

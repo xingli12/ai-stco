@@ -13,6 +13,8 @@ SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SELF_TESTS: List[Tuple[str, List[str]]] = [
     ("interrupt_ledger.py", ["--self-test"]),
+    ("mock_bridge.py", ["--self-test"]),
+    ("session.py", ["--self-test"]),
     ("warpage_tune.py", ["--self-test"]),
     ("test_warpage_tune.py", []),
 ]

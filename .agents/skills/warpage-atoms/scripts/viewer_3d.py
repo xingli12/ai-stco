@@ -374,7 +374,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="kpi-item"><span>UZ 极差 (主口径)</span><b id="kpiRange">--</b></div>
     <div class="kpi-item"><span>Signed Bow</span><b id="kpiBow">--</b></div>
   </div>
-  <div style="font-weight:600;font-size:11.5px;margin-bottom:3px;">UZ Contour (μm)</div>
+  <div id="cbTitle" style="font-weight:600;font-size:11.5px;margin-bottom:2px;">UZ Contour (μm) · 全模型诊断参考</div>
+  <div id="cbScopeNote" style="font-size:10px;color:#64748b;margin-bottom:4px;">图例为全模型极值；主口径以上方单测量面 KPI 为准</div>
   <div class="colorbar-wrap">
     <div class="colorbar-bands" id="colorBands"></div>
     <div class="colorbar-ticks" id="colorTicks"></div>
@@ -818,6 +819,17 @@ function rebuildBuffers() {
     bboxRadius = Math.max(0.5 * Math.hypot(maxX - minX, maxY - minY, maxZ - minZ), 1.0);
     curMinUz = minUz;
     curMaxUz = maxUz;
+  }
+  const cbTitleEl = document.getElementById("cbTitle");
+  const cbNoteEl = document.getElementById("cbScopeNote");
+  if (cbTitleEl && cbNoteEl) {
+    if (scope === "measure") {
+      cbTitleEl.textContent = "UZ Contour (μm) · 单测量面主口径";
+      cbNoteEl.textContent = "当前色标与上方单测量面主口径 KPI 一致";
+    } else {
+      cbTitleEl.textContent = "UZ Contour (μm) · 全模型诊断参考";
+      cbNoteEl.textContent = "图例为全模型极值；主口径以上方单测量面 KPI 为准";
+    }
   }
 
   // Build 3D origin reference axes (X, Y, Z) scaled to package size

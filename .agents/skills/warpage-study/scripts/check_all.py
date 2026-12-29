@@ -16,6 +16,12 @@ SELF_TESTS: List[Tuple[str, List[str]]] = [
     ("guard.py", ["--self-test"]),
     ("orchestrator.py", ["--self-test"]),
     ("calibration_fit.py", ["--self-test"]),
+    ("rounds.py", ["--self-test"]),
+    ("planbuild.py", ["--self-test"]),
+    ("phases.py", ["--self-test"]),
+    ("refresh.py", ["--self-test"]),
+    ("coupling.py", ["--self-test"]),
+    ("scaffold.py", ["--self-test"]),
     ("calib_direct.py", ["--self-test"]),
     ("direct_build.py", ["--self-test"]),
     ("watch_run.py", ["--self-test"]),
@@ -23,6 +29,7 @@ SELF_TESTS: List[Tuple[str, List[str]]] = [
     ("report.py", ["--self-test"]),
     ("test_warpage_study.py", []),
     ("test_build_and_watch.py", []),
+    ("test_offline_e2e.py", []),
 ]
 
 NO_SELF_TEST: Dict[str, str] = {

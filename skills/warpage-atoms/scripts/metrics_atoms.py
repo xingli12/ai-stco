@@ -156,7 +156,8 @@ def compute_surface_metrics(
     - uz_max_um, uz_min_um, uz_range_um (primary metric: UZ max - min on measurement surface)
     - signed_bow_um:
         * quarter_symmetry=True : model spans 1 quadrant [x0, x0+Hx] x [y0, y0+Hy] where (x0, y0) is
-          the package symmetry center. True outer corner inset 5% is (x0 + 0.95*Hx, y0 + 0.95*Hy).
+          the package symmetry center. 5% inset of full package Lx (= 2*Hx) equals 10% of Hx, so the
+          true outer corner sample is (x0 + 0.90*Hx, y0 + 0.90*Hy).
           By X/Y mirror symmetry all 4 package corners share that UZ, so signed_bow = uz_center - uz_outer_corner.
         * quarter_symmetry=False: full package [x0, x0+Lx] x [y0, y0+Ly]; center = (x0+0.5*Lx, y0+0.5*Ly),
           minus mean of 4 corners inset by 5%.

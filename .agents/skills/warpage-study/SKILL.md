@@ -3,59 +3,26 @@ name: warpage-study
 description: Use when orchestrating an end-to-end SIP package warpage study across material calibration, independent verification, gated DOE comparison, project locking, solve budgeting, or formal Q0-Q4 reporting in Ansys 2020 R2.
 ---
 
-# Package Warpage Project Orchestration (`warpage-study`)
+# warpage-study：端到端封装翘曲标定与 DOE 编排（中文协议与定案口径）
 
-## Overview
+## 实测定案与工程红线
+1. **实测定案口径（规则固化）**：
+   - T30/T260（或 A-01 的 25 ℃/250 ℃）实测基准取 **15 样品绝对值中值**（且 T30 取**升温起点**，非回程终点）；
+   - 量测取**底面内窗口径**，`dd_scope=bottom` 取最大面积底面，单测量面为主口径；
+   - **两温度分列不合并、不加权**；标定按温度独立（每温度各自调该温度段 CTE），可选用 `coupling.py` 诊断跨温耦合；
+   - 统一残差口径：`residual_um = sim_um - measured_um`；外部 CTE 一律 `ppm/℃`，仅在 ED 写入边界转 `1/℃`。
+2. **反循环与材料门禁**：
+   - 严禁把仿真结果（`result.json` / `.rst` / `simulated`）充当实测值（`phases.py::evidence_check` 拦截并标 `UNCALIBRATED_EVIDENCE_MISSING`）；
+   - 零材料定义或默认 `Structural Steel` 凑数直接拒跑；模型状态漂移写 `MODEL_STATE_CHANGED.flag` 并禁止进入正式报告；
+   - 算法 `PASS` ≠ 人工工程批准（签字永远单独记录）。
+3. **进程、锁与预算纪律**：
+   - `guard.py` 只读 `Win32_Process` 命令行，同工程双开拒启（rc=6），绝不 `taskkill` 非自己进程；
+   - `BLOCKED_LICENSE` 既不扣预算也不盲目重试；预算耗尽立即停机出中间报告（`BUDGET_EXHAUSTED`）；
+   - 禁止 `Model.RefreshMaterials()`（本机实测 2020 R2 冻死 Mechanical UI），改材料后只在 Workbench 侧 `Model.Refresh()`。
 
-Orchestrates multi-leg package warpage studies (`CAL → merge → VERIFY → gated DOE → RESTORE & verified SAVE`) on top of `warpage-atoms` and `warpage-tune` with fail-closed gates, full-file lock integrity, unified residual signs, and Q0–Q4 qualification reporting.
-
-## Non-Negotiable Engineering Rules
-
-- **Unified residual convention:** **`residual_um = sim_um − measured_um`** everywhere (ledger, diagnosis, CSV, report).
-- **Unified external CTE unit:** **`ppm/℃`** everywhere (`tunables_by_temp` supports distinct materials per temperature, including negative-CTE materials such as `-120 ppm/℃`).
-- **Anti-circular evidence check:** `measured_source` must reference real physical measurements; simulation/mock/copy sources are rejected (`UNCALIBRATED_EVIDENCE_MISSING`).
-- **Full-file lock & read-only guard:** `orchestrator.verify_lock()` checks `profile.json`, `cases.json`, AND every file hash in `00_input/`; `guard.py` checks double-open Workbench processes read-only (never `taskkill`).
-- **Full baseline & restore verification:** `verify_baseline()` checks `Tref`, `Density`, `E(T)`, `ν(T)`, and `Secant CTE(T)`. `RESTORE` sets `clean_saved=True` ONLY when `restore_ok and save_ok and verify_ok`; otherwise marks `RESTORE_MISMATCH`.
-- **Budget & license gates:** Every real solve consumes `1` from `02_state/state.json` (`BUDGET_EXHAUSTED` halts). `BLOCKED_LICENSE` never charges budget and never retries.
-- **Parameter-fingerprinted resume:** Resume keys bind `(leg, temp_c, round, material, cte_ppm, tref_c)` so changing CTE at the same round number never reuses stale results.
-- **Interrupt scope invalidation:** When a `"mesh"` or `"prep"` write triggers `RoundInvalidated`, affected legs are removed from `prepped_legs` so retries actually re-mesh/re-prep. Exceeding retry cap sets `ABORTED_TOO_MANY_INTERRUPTS` (never `INFEASIBLE`).
-- **Strict report isolation:** Two temperatures are listed separately (never weighted). `CALIBRATED`, `FORCED_BY_USER`, and `UNCALIBRATED` ranking tables are strictly separated. Algorithm `PASS` ≠ human `engineering_approval`.
-
-## Q0–Q4 Qualification Levels
-
-| Level | Meaning |
-|---|---|
-| `Q0` | Offline `--mock` validation only (zero physical claims) |
-| `Q1` | Real solve `PASS`, uncalibrated (relative same-material comparison only) |
-| `Q2` | Single-temp calibrated or `FORCED_BY_USER` override |
-| `Q3` | All profile temps `CONVERGED` + independent verify leg `PASS` + verified `measured_source` |
-| `Q4` | `Q3` + mesh-independence study + hysteresis correlation (still requires human sign-off) |
-
-## Secondary Calibration (Quadratic Fit & Diagnosis Card) & Gated DOE
-
-1. **Secondary Calibration / Sensitivity Fit (`scripts/calibration_fit.py`):**
-   - `2` rounds → linear sensitivity fit (`slope_um_per_ppm`, `R²`, feasible interval `[lo, hi]` for `|sim - meas| <= tol_um`, suggested next CTE).
-   - `3+` distinct rounds → **quadratic response fit** (`uz(cte) = a·cte² + b·cte + c`), picking the root closest to the last tested CTE.
-   - Zero-sensitivity guard: if `|slope| <= 1e-9`, flags `INFEASIBLE` and explicitly checks whether **WB-side `model_comp.Refresh()` (`sync_and_open_mechanical`)** was called after `ed_set_cte_point()` (mandatory when reusing an open Mechanical 2020 R2 window!).
-   - Renders `diagnosis_card.txt` via `render_diagnosis_card()`. Script only suggests; human approves (`PASS ≠ engineering_approval`).
-
-2. **Gated DOE Batch Comparison (`calib_direct.py` Stage C + `report.py`):**
-   - Runs **BEFORE** `RESTORE` baseline CTE, strictly gated by `converged_all == True and verify_ok == True`.
-   - Blocked by default when uncalibrated (`blocked_doe.json`, state `BLOCKED`). Explicit `force_doe=True` overrides with `FORCED_BY_USER` / `FORCED_BY_USER(VERIFY_FAIL)`.
-   - Reports split both temperatures side-by-side (never weighted) and physically isolate `CALIBRATED`, `FORCED_BY_USER`, and `UNCALIBRATED` ranking tables.
-
-## Live Ansys 2020 R2 Gotcha & Dual-Channel Human Intervention (Verified 2026-12-29)
-
-- When reusing an already-open Mechanical 2020 R2 window across calibration rounds, **`ed_set_cte_point()` MUST be followed by WB-side `sync_and_open_mechanical()` (`model_comp.Refresh()`)** before the next solve—otherwise Mechanical silently reuses stale cached material properties from memory (never call Mechanical's broken `RefreshMaterials()`).
-- **Dual-channel Human-AI intervention:**
-  1. **Preferred — Spoken commands via `warpage-tune`:** `pause` → `set-cte` (enforces `ppm/℃` + readback + `interrupts.jsonl`) → `resume`.
-  2. **Supported during pause — Manual Workbench GUI edits:** `calib_direct.pause_checkpoint_gate()` calls `reconcile_gui_material_edits()` on resume to diff live ED snapshots against pre-pause snapshots, log `source="gui_edit"` entries into `interrupts.jsonl` (zero black-box edits), prompt confirmation when `confirm_fn` is provided, trigger WB-side `Model.Refresh()`, and raise `RoundInvalidated` so subsequent solves run on the user's edits.
-
-## Multi-System Chain Builder & Live Run Monitor
-
-- **`scripts/direct_build.py`:** Builds multi-leg Workbench projects with deduplicated External Data `.anf` systems, strict **1-to-1 chain** Engineering Data sharing (never star), one-time material import at chain head, and mandatory **`.wbpj` XML `<DataSharedFrom>` topology assertion** (`FAIL_CHAIN_TOPOLOGY` on broken or star links).
-- **`scripts/watch_run.py`:** Always-on-top Tkinter monitor refreshing `run_log.txt` every `2s` with **`【⏸ 暂停】` / `【▶ 继续】`** buttons writing/removing `<direct>/pause_request` (same contract as spoken `warpage-tune pause/resume`).
-
-## Maintenance
-
-Run `python skills/warpage-study/scripts/sync_install.py` after any edit.
+## 标准 CLI 工作流
+1. **建档与冻结**：`orchestrator.py init --project <dir> --profile ... --cases ...` → `orchestrator.py lock --project <dir> --signer <name>` → `orchestrator.py plan --project <dir> --phases 23`。
+2. **多系统链式建工程**：`direct_build.py --config ... --out ...wbpj`（去重 External Data + 严格 1-to-1 链式 ED 共享 + 真实 Ansys 2020 R2 `.wbpj` XML 拓扑断言）。
+3. **直写标定与门禁 DOE**：`calib_direct.py --project <dir> --config ... [--mock] [--force-doe]`，配合 `rounds.py`（轮次台账 + 二次/线性拟合诊断卡）与 `watch_run.py`（置顶进度窗，同时感知 `<direct>/pause_request` 与单跑 `waiting_<slot>.flag`）。
+4. **双通道人工介入**：暂停期支持 `warpage-tune` 口述调参或 Workbench GUI 手改材料（恢复时自动 diff 感知、确认补录 `interrupts.jsonl` 并触发 WB 侧刷新）。
+5. **正式报告**：`report.py build --project <dir>` 输出含 **§3.5 直写标定与数据状态**、**ppm/℃ 与 1/℃ 并列**、**CALIBRATED / FORCED_BY_USER / UNCALIBRATED 物理隔离 DOE 表** 及 **Q0–Q4 资格声明** 的 Markdown 报告。

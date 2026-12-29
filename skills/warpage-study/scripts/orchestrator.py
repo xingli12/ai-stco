@@ -188,6 +188,98 @@ def _self_test() -> int:
     return 0
 
 
+def plan_phases(project_dir: str, phases: str = "123") -> Dict[str, Any]:
+    """Check phase prerequisites (1=ECAD, 2=Calibration, 3=DOE) before execution."""
+    specs_dir = os.path.join(project_dir, "01_specs")
+    profile_path = os.path.join(specs_dir, "profile.json")
+    cases_path = os.path.join(specs_dir, "cases.json")
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    if not os.path.isfile(profile_path) or not os.path.isfile(cases_path):
+        errors.append("Missing 01_specs/profile.json or 01_specs/cases.json (run init first).")
+        return {"ok": False, "phases": phases, "errors": errors, "warnings": warnings}
+
+    profile = _read_json(profile_path)
+    cases_doc = _read_json(cases_path)
+    cases = cases_doc.get("cases") if isinstance(cases_doc, dict) else cases_doc
+    cases = cases if isinstance(cases, list) else []
+
+    if "2" in phases or "3" in phases:
+        mats = profile.get("materials") or []
+        if not mats:
+            errors.append("MATERIAL_MISSING: no material definitions in profile.json (refusing default Steel fallback).")
+    if "2" in phases:
+        cal_refs = [c for c in cases if str(c.get("role", "")) == "cal_ref"]
+        if len(cal_refs) < 2:
+            warnings.append(f"Calibration typically expects >= 2 cal_ref cases; found {len(cal_refs)}.")
+        if not profile.get("measured_source"):
+            errors.append("MEASURED_SOURCE_MISSING: phase 2 calibration requires measured_source in profile.json.")
+    if "3" in phases and "2" not in phases:
+        warnings.append("Running DOE without phase 2 calibration: report will be tagged UNCALIBRATED.")
+
+    return {"ok": len(errors) == 0, "phases": phases, "case_count": len(cases), "errors": errors, "warnings": warnings}
+
+
+def get_project_status(project_dir: str) -> Dict[str, Any]:
+    lock_ok, lock_errs = verify_lock(project_dir)
+    state_path = os.path.join(project_dir, "02_state", "state.json")
+    state = _read_json(state_path) if os.path.isfile(state_path) else {}
+    return {"project_dir": os.path.abspath(project_dir), "lock_ok": lock_ok, "lock_errors": lock_errs, "state": state}
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+
+    raw = argv if argv is not None else sys.argv[1:]
+    if "--self-test" in raw or "self-test" in raw:
+        return _self_test()
+
+    parser = argparse.ArgumentParser(description="warpage-study Project Orchestrator CLI.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init")
+    p_init.add_argument("--project", required=True)
+    p_init.add_argument("--profile", required=True)
+    p_init.add_argument("--cases", required=True)
+    p_init.add_argument("--max-solves", type=int, default=40)
+
+    p_lock = sub.add_parser("lock")
+    p_lock.add_argument("--project", required=True)
+    p_lock.add_argument("--signer", required=True)
+
+    p_plan = sub.add_parser("plan")
+    p_plan.add_argument("--project", required=True)
+    p_plan.add_argument("--phases", choices=["1", "2", "3", "12", "13", "23", "123"], default="123")
+
+    p_st = sub.add_parser("status")
+    p_st.add_argument("--project", required=True)
+
+    p_bd = sub.add_parser("budget")
+    p_bd.add_argument("--project", required=True)
+    p_bd.add_argument("--consume", type=int, default=0)
+
+    args = parser.parse_args(raw)
+    if args.cmd == "init":
+        out = init_project(args.project, args.profile, args.cases, max_solves=args.max_solves)
+    elif args.cmd == "lock":
+        out = lock_project(args.project, args.signer)
+    elif args.cmd == "plan":
+        out = plan_phases(args.project, args.phases)
+    elif args.cmd == "status":
+        out = get_project_status(args.project)
+    elif args.cmd == "budget":
+        if args.consume > 0:
+            ok, b = consume_budget(args.project, args.consume)
+            out = {"allowed": ok, "budget": b, "status": "OK" if ok else "BUDGET_EXHAUSTED"}
+        else:
+            out = get_project_status(args.project).get("state", {}).get("budget", {})
+    else:
+        raise ValueError(args.cmd)
+
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if out.get("ok", True) and out.get("allowed", True) else 2
+
+
 if __name__ == "__main__":
-    if "--self-test" in sys.argv or "self-test" in sys.argv:
-        sys.exit(_self_test())
+    sys.exit(main())

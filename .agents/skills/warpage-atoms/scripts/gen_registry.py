@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Atom Registry Generator (gen_registry.py).
+Generates skills/warpage-atoms/atoms/registry.json from canonical slot & atom metadata.
+Do NOT hand-edit atoms/registry.json; re-run this script after changing atom schemas.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from typing import Any, Dict, List
+
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+SKILL_DIR = os.path.abspath(os.path.join(SCRIPTS_DIR, ".."))
+REGISTRY_PATH = os.path.join(SKILL_DIR, "atoms", "registry.json")
+
+SLOT_ORDER = ["ed_materials", "import_trace", "mesh", "settings", "solve", "results"]
+
+REGISTRY_DATA: Dict[str, Any] = {
+    "schema_version": "1.0",
+    "generated_by": "scripts/gen_registry.py",
+    "slot_order": SLOT_ORDER,
+    "atoms": {
+        "ed_materials": {
+            "slot": "ed_materials",
+            "intent": "Upsert temperature-dependent SIP materials in Workbench Engineering Data (CTE externally in ppm/C).",
+            "requires": [],
+            "idempotent": True,
+            "verified": True,
+            "params": {
+                "tref_c": {"type": "number", "range": [-50.0, 400.0], "default": 175.0, "required": False},
+                "definitions": {"type": "array", "required": True},
+            },
+        },
+        "import_trace": {
+            "slot": "import_trace",
+            "intent": "Assign body materials with fail-closed geometry audit and optional External Data trace mapping.",
+            "requires": ["ed_materials"],
+            "idempotent": True,
+            "verified": True,
+            "params": {
+                "body_material_map": {"type": "object", "required": True},
+                "anf_path": {"type": "string", "required": False, "ascii_only": True},
+                "scdoc_path": {"type": "string", "required": False, "ascii_only": True},
+            },
+        },
+        "mesh": {
+            "slot": "mesh",
+            "intent": "Generate conformal shared-topology 3D mesh (linear or quadratic).",
+            "requires": ["import_trace"],
+            "idempotent": True,
+            "verified": True,
+            "params": {
+                "element_size_mm": {"type": "number", "range": [0.05, 5.0], "default": 0.4, "required": False},
+                "element_order": {"type": "enum", "values": ["linear", "quadratic"], "default": "linear", "required": False},
+                "resolution": {"type": "integer", "range": [1, 7], "default": 4, "required": False},
+            },
+        },
+        "settings": {
+            "slot": "settings",
+            "intent": "Configure thermal load temperature, symmetry/Z-pin BCs, Large Deflection, and solver cores.",
+            "requires": ["mesh"],
+            "idempotent": True,
+            "verified": True,
+            "params": {
+                "temp_c": {"type": "number", "range": [-65.0, 350.0], "default": 25.0, "required": True},
+                "tref_c": {"type": "number", "range": [-50.0, 400.0], "default": 175.0, "required": False},
+                "cores": {"type": "integer", "range": [1, 12], "default": 4, "required": False},
+                "large_deflection": {"type": "boolean", "default": True, "required": False},
+                "quarter_symmetry": {"type": "boolean", "default": True, "required": False},
+            },
+        },
+        "solve": {
+            "slot": "solve",
+            "intent": "Run Static Structural thermo-mechanical solve with HPC core fallback and license detection.",
+            "requires": ["settings"],
+            "idempotent": True,
+            "verified": True,
+            "params": {
+                "channel": {"type": "enum", "values": ["bridge", "ws"], "default": "bridge", "required": False},
+                "autofix": {"type": "enum", "values": ["off", "on"], "default": "off", "required": False},
+            },
+        },
+        "results": {
+            "slot": "results",
+            "intent": "Extract single-surface directional Z warpage, signed bow, 3D WebGL HTML, VTU, and 4-view PNGs.",
+            "requires": ["solve"],
+            "idempotent": True,
+            "verified": True,
+            "params": {
+                "measure_surface": {"type": "enum", "values": ["bottom", "top"], "default": "bottom", "required": False},
+                "dd_scope": {"type": "enum", "values": ["bottom", "top", "all"], "default": "bottom", "required": False},
+                "unit": {"type": "enum", "values": ["um", "mm"], "default": "um", "required": False},
+            },
+        },
+    },
+}
+
+
+def generate_registry(out_path: str = REGISTRY_PATH) -> str:
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(REGISTRY_DATA, f, ensure_ascii=False, indent=2)
+    return out_path
+
+
+def _self_test() -> int:
+    path = generate_registry(REGISTRY_PATH)
+    with open(path, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+    assert loaded["slot_order"] == SLOT_ORDER
+    assert len(loaded["atoms"]) == 6
+    print("[PASS] gen_registry self-test")
+    return 0
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        sys.exit(_self_test())
+    out = generate_registry()
+    print(f"[OK] Generated {out}")
