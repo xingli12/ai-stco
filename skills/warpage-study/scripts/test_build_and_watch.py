@@ -115,6 +115,53 @@ class TestDirectBuildAndWatchRun(unittest.TestCase):
         self.assertFalse(ok_brk)
         self.assertTrue(any("FAIL_CHAIN_TOPOLOGY" in e for e in errs_brk))
 
+    def test_real_wb2020r2_xml_chain_star_and_broken(self) -> None:
+        def _make_wb2020r2_xml(ed1_src: str, ed2_src: str) -> str:
+            return f"""<?xml version="1.0" encoding="utf-8"?>
+<Storage>
+  <Project Version="9.1">
+    <ReferenceCache>
+      <ProjectReferenceList>
+        <ReferenceList valType="String">{{
+"d7a80597-f565-4a43-9e64-4140926aab21": "/Schematic/Component:Engineering Data",
+"36cd3b9f-84d4-449f-aa5d-46f2b4c152ba": "/Schematic/Component:Engineering Data 1",
+"c300a056-cb98-4374-896a-c90d37430d58": "/Schematic/Component:Engineering Data 2",
+"bde3ab30-ade5-4999-8280-12a9d958870b": "/Schematic/System:SYS",
+"becf0e83-2d7e-45f0-a3de-7017c08138d8": "/Schematic/System:SYS 1",
+"778d269b-90e5-421d-8ae7-aa95fd8597b4": "/Schematic/System:SYS 2"
+}}</ReferenceList>
+      </ProjectReferenceList>
+    </ReferenceCache>
+  </Project>
+  <Containers>
+    <Container Name="Schematic" Version="1.0">
+      <Object Name="/Schematic/Component:Engineering Data" Version="1.0">
+        <member-data valType="String">{{"DisplayText": "Engineering Data", "ImageName": "EngDataComponent16x16", "DataSharedFrom": None, "DataSharing": "None", "DataContainer": "Engineering Data", "InSystem": $$bde3ab30-ade5-4999-8280-12a9d958870b}}</member-data>
+      </Object>
+      <Object Name="/Schematic/Component:Engineering Data 1" Version="1.0">
+        <member-data valType="String">{{"DisplayText": "Engineering Data", "ImageName": "EngDataComponent16x16", "DataSharedFrom": {ed1_src}, "DataSharing": "Full", "DataContainer": "Engineering Data", "InSystem": $$becf0e83-2d7e-45f0-a3de-7017c08138d8}}</member-data>
+      </Object>
+      <Object Name="/Schematic/Component:Engineering Data 2" Version="1.0">
+        <member-data valType="String">{{"DisplayText": "Engineering Data", "ImageName": "EngDataComponent16x16", "DataSharedFrom": {ed2_src}, "DataSharing": "Full", "DataContainer": "Engineering Data", "InSystem": $$778d269b-90e5-421d-8ae7-aa95fd8597b4}}</member-data>
+      </Object>
+    </Container>
+  </Containers>
+</Storage>"""
+
+        ed0 = "$$d7a80597-f565-4a43-9e64-4140926aab21"
+        ed1 = "$$36cd3b9f-84d4-449f-aa5d-46f2b4c152ba"
+
+        ok, errs = DB.verify_chain_topology_xml(_make_wb2020r2_xml(ed0, ed1), ["SYS", "SYS 1", "SYS 2"])
+        self.assertTrue(ok, errs)
+
+        ok_star, errs_star = DB.verify_chain_topology_xml(_make_wb2020r2_xml(ed0, ed0), ["SYS", "SYS 1", "SYS 2"])
+        self.assertFalse(ok_star)
+        self.assertTrue(any("FAIL_CHAIN_TOPOLOGY" in e for e in errs_star))
+
+        ok_brk, errs_brk = DB.verify_chain_topology_xml(_make_wb2020r2_xml(ed0, "None"), ["SYS", "SYS 1", "SYS 2"])
+        self.assertFalse(ok_brk)
+        self.assertTrue(any("FAIL_CHAIN_TOPOLOGY" in e for e in errs_brk))
+
     def test_build_multi_direct_deduplicates_anf_and_verifies_report(self) -> None:
         anf1 = os.path.join(self.tmpdir, "CS000513.anf")
         anf2 = os.path.join(self.tmpdir, "CS000512.anf")

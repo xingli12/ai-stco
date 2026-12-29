@@ -14,9 +14,11 @@ Automates:
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as dt
 import json
 import os
+import re
 import sys
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -32,14 +34,112 @@ def _strip_ns(tag: str) -> str:
     return tag.split("}", 1)[-1] if "}" in tag else tag
 
 
+_WB_REF_RE = re.compile(r"\$\$([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
+
+
+def _parse_wb_member_dict(raw: str) -> Dict[str, Any]:
+    """
+    Parse Workbench 2020 R2 <member-data> Python-dict literal where object references
+    appear as bare $$<uuid> tokens.
+    """
+    sanitized = _WB_REF_RE.sub(r'"$$\1"', raw.strip())
+    data = ast.literal_eval(sanitized)
+    return data if isinstance(data, dict) else {}
+
+
+def _parse_wb2020r2_ed_links(root: ET.Element) -> Dict[str, str]:
+    """
+    Parse real Ansys Workbench 2020 R2 .wbpj XML (<Storage>/<Project>/<ReferenceCache>
+    + <Container Name="Schematic">/<Object Name="/Schematic/Component:...">).
+    Returns {downstream_sys_name: upstream_source_sys_name} for shared Engineering Data.
+    """
+    uuid_to_path: Dict[str, str] = {}
+    for elem in root.iter():
+        if _strip_ns(elem.tag) == "ReferenceList" and elem.text and "{" in elem.text:
+            try:
+                parsed = json.loads(elem.text)
+            except Exception:
+                continue
+            if isinstance(parsed, dict):
+                for uid, path in parsed.items():
+                    if isinstance(uid, str) and isinstance(path, str):
+                        uuid_to_path[uid.lower()] = path
+
+    if not uuid_to_path:
+        return {}
+
+    def _resolve_sys_name(ref_str: Any) -> str:
+        if not isinstance(ref_str, str) or not ref_str.startswith("$$"):
+            return ""
+        path = uuid_to_path.get(ref_str[2:].lower(), "")
+        prefix = "/Schematic/System:"
+        return path[len(prefix):] if path.startswith(prefix) else ""
+
+    def _resolve_comp_path(ref_str: Any) -> str:
+        if not isinstance(ref_str, str) or not ref_str.startswith("$$"):
+            return ""
+        return uuid_to_path.get(ref_str[2:].lower(), "")
+
+    # Collect Engineering Data components: comp_obj_path -> {sys_name, shared_from_comp_path}
+    ed_comps: Dict[str, Dict[str, str]] = {}
+    for elem in root.iter():
+        if _strip_ns(elem.tag) != "Object":
+            continue
+        obj_path = elem.attrib.get("Name") or elem.attrib.get("name") or ""
+        if not obj_path.startswith("/Schematic/Component:"):
+            continue
+        member_text = ""
+        for ch in elem:
+            if _strip_ns(ch.tag) == "member-data" and ch.text:
+                member_text = ch.text
+                break
+        if not member_text:
+            continue
+        try:
+            meta = _parse_wb_member_dict(member_text)
+        except Exception:
+            continue
+        is_ed = (
+            meta.get("DisplayText") == "Engineering Data"
+            or meta.get("DataContainer") == "Engineering Data"
+            or meta.get("ImageName") == "EngDataComponent16x16"
+        )
+        if not is_ed:
+            continue
+        sys_name = _resolve_sys_name(meta.get("InSystem"))
+        src_comp_path = _resolve_comp_path(meta.get("DataSharedFrom"))
+        if sys_name:
+            ed_comps[obj_path] = {
+                "sys_name": sys_name,
+                "src_comp_path": src_comp_path,
+                "data_sharing": str(meta.get("DataSharing") or ""),
+            }
+
+    links: Dict[str, str] = {}
+    for info in ed_comps.values():
+        src_path = info["src_comp_path"]
+        if src_path and src_path in ed_comps:
+            links[info["sys_name"]] = ed_comps[src_path]["sys_name"]
+    return links
+
+
 def parse_ed_share_links_from_wbpj_xml(xml_text: str) -> Dict[str, str]:
     """
     Parse .wbpj XML and return mapping {downstream_sys_name: upstream_source_sys_name}
-    for every Engineering Data <DataSharedFrom> link.
+    for every Engineering Data share link. Supports both:
+    - Real Ansys Workbench 2020 R2 <Storage>/<Containers>/<Container Name="Schematic"> XML
+    - Simplified <WorkbenchProject>/<System>/<Component>/<DataSharedFrom> test XML.
     """
     root = ET.fromstring(xml_text)
-    links: Dict[str, str] = {}
 
+    # First try real Workbench 2020 R2 XML format
+    if _strip_ns(root.tag) == "Storage" or any(
+        _strip_ns(e.tag) == "Object" and (e.attrib.get("Name") or "").startswith("/Schematic/Component:")
+        for e in root.iter()
+    ):
+        return _parse_wb2020r2_ed_links(root)
+
+    links: Dict[str, str] = {}
     for elem in root.iter():
         if _strip_ns(elem.tag) != "System":
             continue
