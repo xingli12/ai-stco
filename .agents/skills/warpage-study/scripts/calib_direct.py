@@ -179,6 +179,169 @@ def _apply_invalidation_to_prepped_legs(
     return cleared
 
 
+def _pause_request_matches(direct_dir: str, label: str, leg: Optional[str] = None) -> bool:
+    pr_path = os.path.join(direct_dir, "pause_request")
+    if not os.path.exists(pr_path):
+        return False
+    try:
+        with open(pr_path, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        req = json.loads(raw) if raw else {"stop_at": "next"}
+    except Exception:
+        req = {"stop_at": "next"}
+    stop_at = str(req.get("stop_at", "next")).strip().lower()
+    req_leg = req.get("leg")
+    if req_leg and str(req_leg) != str(leg or ""):
+        return False
+    return stop_at == "next" or stop_at == str(label).strip().lower()
+
+
+def reconcile_gui_material_edits(
+    direct_dir: str,
+    before_snaps: Dict[str, Dict[str, Any]],
+    ed_snapshot_fn: Callable[[str], Dict[str, Any]],
+    confirm_fn: Optional[Callable[[List[Dict[str, Any]]], bool]] = None,
+    ed_refresh_fn: Optional[Callable[[], Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Compare live Engineering Data snapshots against pre-pause snapshots.
+    When manual GUI edits are detected:
+    - Extracts changed Secant CTE columns in external ppm/C
+    - Prompts optional confirm_fn(changes) before adopting (fail-closed record either way)
+    - Logs source='gui_edit' entries into interrupts.jsonl (zero black-box edits!)
+    - Triggers WB-side ed_refresh_fn() (Model.Refresh()) when adopted
+    """
+    changes: List[Dict[str, Any]] = []
+    updated_cte_ppm: Dict[str, Dict[str, float]] = {}
+    scopes: List[str] = []
+
+    for mat_name, before_snap in before_snaps.items():
+        after_snap = ed_snapshot_fn(mat_name)
+        diffs = C.compare_material_snapshots(before_snap, after_snap)
+        if not diffs:
+            continue
+
+        cte_changes: Dict[str, float] = {}
+        b_cte = {
+            f"{float(r['temp_c']):g}": float(r["cte_per_c"])
+            for r in (before_snap.get("secant_cte_table") or [])
+            if r.get("temp_c") is not None
+        }
+        a_cte = {
+            f"{float(r['temp_c']):g}": float(r["cte_per_c"])
+            for r in (after_snap.get("secant_cte_table") or [])
+            if r.get("temp_c") is not None
+        }
+        for tk, av in a_cte.items():
+            if tk not in b_cte or abs(av - b_cte[tk]) > 1e-11:
+                cte_changes[tk] = round(M.per_c_to_ppm(av), 6)
+
+        only_cte = all(d.startswith("CTE@") for d in diffs)
+        op = "set_cte" if only_cte else "set_body_material"
+        sc = IL.invalidation_scope_for(op)
+        if sc and sc not in scopes:
+            scopes.append(sc)
+        if cte_changes:
+            updated_cte_ppm[mat_name] = cte_changes
+
+        changes.append({
+            "material": mat_name,
+            "op": op,
+            "diffs": diffs,
+            "cte_changes_ppm": cte_changes,
+            "after_snapshot": after_snap,
+        })
+
+    if not changes:
+        return {"changed": False, "adopted": False, "status": "NO_GUI_EDIT", "changes": [], "invalidation_scopes": [], "updated_cte_ppm": {}}
+
+    adopted = True if confirm_fn is None else bool(confirm_fn(changes))
+    for ch in changes:
+        IL.append_interrupt(
+            direct_dir,
+            op=ch["op"],
+            target={"material": ch["material"]},
+            value={"cte_changes_ppm": ch["cte_changes_ppm"], "diffs": ch["diffs"], "adopted": adopted},
+            applied_to_bridge=True,
+            source="gui_edit",
+            note=f"Detected manual Workbench GUI edit (adopted={adopted})",
+        )
+
+    if not adopted:
+        return {
+            "changed": True,
+            "adopted": False,
+            "status": "GUI_EDIT_REJECTED",
+            "changes": changes,
+            "invalidation_scopes": [],
+            "updated_cte_ppm": updated_cte_ppm,
+        }
+
+    if ed_refresh_fn is not None:
+        ed_refresh_fn()
+
+    return {
+        "changed": True,
+        "adopted": True,
+        "status": "GUI_EDIT_ADOPTED",
+        "changes": changes,
+        "invalidation_scopes": scopes,
+        "updated_cte_ppm": updated_cte_ppm,
+    }
+
+
+def pause_checkpoint_gate(
+    direct_dir: str,
+    label: str,
+    leg: Optional[str] = None,
+    tracked_materials: Optional[List[str]] = None,
+    ed_snapshot_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+    ed_refresh_fn: Optional[Callable[[], Any]] = None,
+    confirm_fn: Optional[Callable[[List[Dict[str, Any]]], bool]] = None,
+    wait_fn: Optional[Callable[[], None]] = None,
+    in_flight: bool = True,
+) -> Dict[str, Any]:
+    """
+    Unified pause checkpoint gate supporting dual-channel Human-AI Co-building:
+    - When pause_request matches, captures pre-pause ED snapshots, waits for resume,
+      and runs reconcile_gui_material_edits() to detect manual GUI edits on resume.
+    - If GUI edits are adopted while in_flight, raises RoundInvalidated with exact scopes.
+    """
+    if not _pause_request_matches(direct_dir, label, leg):
+        return {"paused": False, "gui_reconcile": None}
+
+    before_snaps: Dict[str, Dict[str, Any]] = {}
+    if ed_snapshot_fn is not None and tracked_materials:
+        for mat_name in tracked_materials:
+            before_snaps[mat_name] = ed_snapshot_fn(mat_name)
+
+    if wait_fn is not None:
+        wait_fn()
+    else:
+        import time as _time
+        pr_path = os.path.join(direct_dir, "pause_request")
+        while os.path.exists(pr_path):
+            _time.sleep(1.0)
+
+    gui_rec = None
+    if before_snaps and ed_snapshot_fn is not None:
+        gui_rec = reconcile_gui_material_edits(
+            direct_dir=direct_dir,
+            before_snaps=before_snaps,
+            ed_snapshot_fn=ed_snapshot_fn,
+            confirm_fn=confirm_fn,
+            ed_refresh_fn=ed_refresh_fn,
+        )
+        if in_flight and gui_rec["adopted"] and gui_rec["invalidation_scopes"]:
+            raise RoundInvalidated(
+                f"Adopted manual Workbench GUI edit(s) during pause at '{label}': scopes={gui_rec['invalidation_scopes']}",
+                scopes=gui_rec["invalidation_scopes"],
+                legs=[leg] if leg else [],
+            )
+
+    return {"paused": True, "gui_reconcile": gui_rec}
+
+
 def run_direct_study(
     project_dir: str,
     direct_cfg: Dict[str, Any],

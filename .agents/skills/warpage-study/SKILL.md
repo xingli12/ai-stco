@@ -44,9 +44,12 @@ Orchestrates multi-leg package warpage studies (`CAL → merge → VERIFY → ga
    - Blocked by default when uncalibrated (`blocked_doe.json`, state `BLOCKED`). Explicit `force_doe=True` overrides with `FORCED_BY_USER` / `FORCED_BY_USER(VERIFY_FAIL)`.
    - Reports split both temperatures side-by-side (never weighted) and physically isolate `CALIBRATED`, `FORCED_BY_USER`, and `UNCALIBRATED` ranking tables.
 
-## Live Ansys 2020 R2 Gotcha (Verified 2026-12-29)
+## Live Ansys 2020 R2 Gotcha & Dual-Channel Human Intervention (Verified 2026-12-29)
 
 - When reusing an already-open Mechanical 2020 R2 window across calibration rounds, **`ed_set_cte_point()` MUST be followed by WB-side `sync_and_open_mechanical()` (`model_comp.Refresh()`)** before the next solve—otherwise Mechanical silently reuses stale cached material properties from memory (never call Mechanical's broken `RefreshMaterials()`).
+- **Dual-channel Human-AI intervention:**
+  1. **Preferred — Spoken commands via `warpage-tune`:** `pause` → `set-cte` (enforces `ppm/℃` + readback + `interrupts.jsonl`) → `resume`.
+  2. **Supported during pause — Manual Workbench GUI edits:** `calib_direct.pause_checkpoint_gate()` calls `reconcile_gui_material_edits()` on resume to diff live ED snapshots against pre-pause snapshots, log `source="gui_edit"` entries into `interrupts.jsonl` (zero black-box edits), prompt confirmation when `confirm_fn` is provided, trigger WB-side `Model.Refresh()`, and raise `RoundInvalidated` so subsequent solves run on the user's edits.
 
 ## Maintenance
 
