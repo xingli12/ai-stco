@@ -190,6 +190,109 @@ class TestWarpageStudy(unittest.TestCase):
         self.assertEqual(summary["aborted_reason"], "ABORTED_TOO_MANY_INTERRUPTS")
         self.assertNotEqual(summary["overall"], "INFEASIBLE_OPPOSITE_SIGN")
 
+    def test_gui_material_edit_detection_and_confirm_during_pause(self) -> None:
+        direct_dir = os.path.join(self.proj, "03_runs", "direct")
+        before = {
+            "EMC_A01": {
+                "tref_c": 175.0,
+                "density_kg_m3": 1950.0,
+                "elasticity_table": [{"temp_c": 25.0, "youngs_pa": 2.1183e10, "poissons_ratio": 0.235}],
+                "secant_cte_table": [{"temp_c": 25.0, "cte_per_c": 1.55e-5}],
+            }
+        }
+        after_same = json.loads(json.dumps(before))
+        refreshed = {"count": 0}
+
+        def _refresh() -> None:
+            refreshed["count"] += 1
+
+        # 1. No GUI edit -> clean no-op
+        r_none = CD.reconcile_gui_material_edits(
+            direct_dir=direct_dir,
+            before_snaps=before,
+            ed_snapshot_fn=lambda m: after_same[m],
+            ed_refresh_fn=_refresh,
+        )
+        self.assertFalse(r_none["changed"])
+        self.assertEqual(refreshed["count"], 0)
+        self.assertEqual(IL.read_interrupts_since(direct_dir, 0), [])
+
+        # 2. User edits EMC_A01 25C CTE in Workbench GUI (15.5 -> 13.2 ppm/C) & confirms adoption
+        after_edited = json.loads(json.dumps(before))
+        after_edited["EMC_A01"]["secant_cte_table"][0]["cte_per_c"] = 1.32e-5
+
+        r_ok = CD.reconcile_gui_material_edits(
+            direct_dir=direct_dir,
+            before_snaps=before,
+            ed_snapshot_fn=lambda m: after_edited[m],
+            confirm_fn=lambda changes: True,
+            ed_refresh_fn=_refresh,
+        )
+        self.assertTrue(r_ok["changed"])
+        self.assertTrue(r_ok["adopted"])
+        self.assertEqual(refreshed["count"], 1)
+        self.assertEqual(r_ok["invalidation_scopes"], ["cte"])
+        self.assertAlmostEqual(r_ok["updated_cte_ppm"]["EMC_A01"]["25"], 13.2, places=4)
+
+        entries = IL.read_interrupts_since(direct_dir, 0)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["source"], "gui_edit")
+        self.assertEqual(entries[0]["op"], "set_cte")
+        self.assertTrue(entries[0]["is_math_write"])
+
+        # 3. User rejects detected GUI edit -> recorded as un-adopted, NO Model.Refresh()
+        r_rej = CD.reconcile_gui_material_edits(
+            direct_dir=direct_dir,
+            before_snaps=before,
+            ed_snapshot_fn=lambda m: after_edited[m],
+            confirm_fn=lambda changes: False,
+            ed_refresh_fn=_refresh,
+        )
+        self.assertTrue(r_rej["changed"])
+        self.assertFalse(r_rej["adopted"])
+        self.assertEqual(r_rej["status"], "GUI_EDIT_REJECTED")
+        self.assertEqual(refreshed["count"], 1)
+
+    def test_pause_checkpoint_gate_invalidates_round_on_gui_edit(self) -> None:
+        direct_dir = os.path.join(self.proj, "03_runs", "direct")
+        os.makedirs(direct_dir, exist_ok=True)
+        with open(os.path.join(direct_dir, "pause_request"), "w", encoding="utf-8") as f:
+            json.dump({"stop_at": "settings", "leg": "leg20"}, f)
+
+        base_snap = {
+            "tref_c": 175.0,
+            "density_kg_m3": 1950.0,
+            "elasticity_table": [{"temp_c": 25.0, "youngs_pa": 2.1183e10, "poissons_ratio": 0.235}],
+            "secant_cte_table": [{"temp_c": 25.0, "cte_per_c": 1.55e-5}],
+        }
+        live_state = {"cte": 1.55e-5}
+
+        def _snap(mat: str) -> Dict[str, Any]:
+            s = json.loads(json.dumps(base_snap))
+            s["secant_cte_table"][0]["cte_per_c"] = live_state["cte"]
+            return s
+
+        def _wait_and_simulate_user_edit() -> None:
+            # Simulate user editing CTE in GUI while paused and deleting pause_request to resume
+            live_state["cte"] = 1.25e-5
+            os.remove(os.path.join(direct_dir, "pause_request"))
+
+        refreshed = {"count": 0}
+        with self.assertRaises(CD.RoundInvalidated) as ctx:
+            CD.pause_checkpoint_gate(
+                direct_dir=direct_dir,
+                label="settings",
+                leg="leg20",
+                tracked_materials=["EMC_A01"],
+                ed_snapshot_fn=_snap,
+                ed_refresh_fn=lambda: refreshed.__setitem__("count", refreshed["count"] + 1),
+                confirm_fn=lambda changes: True,
+                wait_fn=_wait_and_simulate_user_edit,
+                in_flight=True,
+            )
+        self.assertIn("cte", ctx.exception.scopes)
+        self.assertEqual(refreshed["count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
