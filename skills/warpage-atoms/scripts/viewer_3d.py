@@ -817,15 +817,15 @@ function rebuildBuffers() {
   if (minX <= maxX) {
     bboxCenter = [0.5 * (minX + maxX), 0.5 * (minY + maxY), 0.5 * (minZ + maxZ)];
     bboxRadius = Math.max(0.5 * Math.hypot(maxX - minX, maxY - minY, maxZ - minZ), 1.0);
-    const hasClimMin = (typeof META.clim_min_um === "number" && isFinite(META.clim_min_um));
-    const hasClimMax = (typeof META.clim_max_um === "number" && isFinite(META.clim_max_um));
-    curMinUz = hasClimMin ? META.clim_min_um : minUz;
-    curMaxUz = hasClimMax ? META.clim_max_um : maxUz;
+    const hasClimMin = (typeof META_DATA.clim_min_um === "number" && isFinite(META_DATA.clim_min_um));
+    const hasClimMax = (typeof META_DATA.clim_max_um === "number" && isFinite(META_DATA.clim_max_um));
+    curMinUz = hasClimMin ? META_DATA.clim_min_um : minUz;
+    curMaxUz = hasClimMax ? META_DATA.clim_max_um : maxUz;
   }
   const cbTitleEl = document.getElementById("cbTitle");
   const cbNoteEl = document.getElementById("cbScopeNote");
-  const unitTag = (META.display_unit === "mm") ? "mm (internal μm)" : "μm";
-  const climTag = (typeof META.clim_min_um === "number" || typeof META.clim_max_um === "number") ? " [固定色阶]" : "";
+  const unitTag = (META_DATA.display_unit === "mm") ? "mm (internal μm)" : "μm";
+  const climTag = (typeof META_DATA.clim_min_um === "number" || typeof META_DATA.clim_max_um === "number") ? " [固定色阶]" : "";
   if (cbTitleEl && cbNoteEl) {
     if (scope === "measure") {
       cbTitleEl.textContent = `UZ Contour (${unitTag})${climTag} · 单测量面主口径`;
@@ -1427,6 +1427,9 @@ def _self_test() -> int:
         vp = export_warpage_vtu(mesh, os.path.join(td, "w.vtu"))
         pp = write_mock_contour_png(os.path.join(td, "w.png"))
         assert os.path.isfile(hp) and os.path.isfile(vp) and os.path.isfile(pp)
+        with open(hp, "r", encoding="utf-8") as hf:
+            html_out = hf.read()
+        assert "META." not in html_out, "Undefined JS variable META. found in viewer_3d HTML (must use META_DATA.)"
     finally:
         shutil.rmtree(td, ignore_errors=True)
     print("[PASS] viewer_3d self-test")
