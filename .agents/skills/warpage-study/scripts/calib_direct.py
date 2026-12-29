@@ -461,6 +461,41 @@ def pause_checkpoint_gate(
     return {"paused": True, "gui_reconcile": gui_rec}
 
 
+def validate_direct_cfg(direct_cfg: Dict[str, Any]) -> List[str]:
+    """Validate direct_cfg for clear field-named errors instead of bare KeyError/TypeError (F15)."""
+    errs: List[str] = []
+    if not isinstance(direct_cfg, dict):
+        return ["direct_cfg must be a JSON object."]
+    temps_raw = direct_cfg.get("temps_c")
+    if not isinstance(temps_raw, list) or len(temps_raw) == 0:
+        errs.append("INVALID_CONFIG: temps_c must be a non-empty list of temperatures.")
+    tol_val = direct_cfg.get("tol_um", 1.0)
+    try:
+        if float(tol_val) < 0.0:
+            errs.append(f"INVALID_CONFIG: tol_um must be >= 0, got {tol_val}.")
+    except (TypeError, ValueError):
+        errs.append(f"INVALID_CONFIG: tol_um must be numeric, got {tol_val!r}.")
+    if "system_map" in direct_cfg and not isinstance(direct_cfg.get("system_map"), dict):
+        errs.append("INVALID_CONFIG: system_map must be a dict mapping leg -> Workbench system name.")
+    cal_legs = list(direct_cfg.get("cal_legs") or [])
+    meas_raw = direct_cfg.get("measured_uz_range_um")
+    if isinstance(meas_raw, dict) and isinstance(temps_raw, list) and cal_legs:
+        for t in temps_raw:
+            try:
+                t_key = f"{float(t):g}"
+            except (TypeError, ValueError):
+                errs.append(f"INVALID_CONFIG: temps_c element must be numeric, got {t!r}.")
+                continue
+            t_block = meas_raw.get(t_key)
+            if not isinstance(t_block, dict):
+                errs.append(f"INVALID_CONFIG: missing measured_uz_range_um[{t_key}] mapping.")
+                continue
+            for leg in cal_legs:
+                if leg not in t_block or t_block.get(leg) is None:
+                    errs.append(f"INVALID_CONFIG: missing measured_uz_range_um[{t_key}][{leg}].")
+    return errs
+
+
 def run_direct_study(
     project_dir: str,
     direct_cfg: Dict[str, Any],
@@ -483,6 +518,13 @@ def run_direct_study(
     direct_dir = os.path.join(project_dir, "03_runs", "direct")
     solves_dir = os.path.join(direct_dir, "solves")
     os.makedirs(solves_dir, exist_ok=True)
+
+    # 0. Explicit config guard (F15) before touching Workbench/budget
+    cfg_errors = validate_direct_cfg(direct_cfg)
+    if cfg_errors:
+        res_cfg = {"overall": "INVALID_CONFIG", "errors": cfg_errors}
+        _write_json(os.path.join(direct_dir, "summary.json"), res_cfg)
+        return res_cfg
 
     # 1. Anti-circular evidence check
     ev_ok, ev_verdict, ev_status = C.evidence_check(direct_cfg.get("measured_source"))

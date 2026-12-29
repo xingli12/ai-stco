@@ -1501,6 +1501,32 @@ def tool_get_status(params):
     }
 
 
+def _safe_hud_unicode(val):
+    """IronPython 2.7 safe conversion to unicode + BMP sanitization."""
+    try:
+        if isinstance(val, unicode):
+            return _sanitize_bmp(val)
+    except Exception:
+        pass
+    try:
+        return _sanitize_bmp(str(val).decode("utf-8", "replace"))
+    except Exception:
+        try:
+            return _sanitize_bmp(repr(val))
+        except Exception:
+            return u""
+
+
+def _hud_append_live(line_text):
+    """Push a live log line straight into HUD LogBox & StepLabel immediately (works even without run_log.txt)."""
+    global _HUD_FORM
+    if _HUD_FORM is not None and not _HUD_FORM.IsDisposed and hasattr(_HUD_FORM, "AppendLiveLog"):
+        try:
+            _HUD_FORM.AppendLiveLog(_safe_hud_unicode(line_text))
+        except Exception:
+            pass
+
+
 def tool_log_event(params):
     msg = _sanitize_bmp(params.get("message", ""))
     level = _sanitize_bmp(params.get("level", "INFO")).upper()
@@ -1510,6 +1536,7 @@ def tool_log_event(params):
     _BRIDGE_LOG_EVENTS.append(line)
     if len(_BRIDGE_LOG_EVENTS) > 200:
         del _BRIDGE_LOG_EVENTS[:-200]
+    _hud_append_live(u"{0} [{1}] {2}".format(ts, level, msg))
     if log_path:
         try:
             parent = os.path.dirname(str(log_path))
@@ -1766,6 +1793,15 @@ def _on_ui_timer_tick(sender, event_args):
     _LAST_ACTION = str(action)
 
     _set_hud_status(_describe_action_zh(action, params), (255, 244, 206))
+    # Tail run_log.txt BEFORE appending live action echo so switching run_dir never wipes the fresh echo
+    if _HUD_FORM is not None and not _HUD_FORM.IsDisposed and hasattr(_HUD_FORM, "RefreshLog"):
+        try:
+            _HUD_FORM.RefreshLog(_HUD_RUN_DIR)
+        except Exception:
+            pass
+    _ts_now = System.DateTime.UtcNow.ToString("HH:mm:ss")
+    if action not in ("log_event", "hud_status", "get_status", "ping"):
+        _hud_append_live(u"{0} [BRIDGE] → {1} ({2})".format(_ts_now, _describe_action_zh(action, params), _safe_hud_unicode(action)))
     try:
         handler = ACTION_HANDLERS.get(action)
         if handler is None:
@@ -1777,15 +1813,27 @@ def _on_ui_timer_tick(sender, event_args):
             "action": action,
             "data": data,
         }
+        if action not in ("log_event", "hud_status", "get_status", "ping"):
+            _ts_end = System.DateTime.UtcNow.ToString("HH:mm:ss")
+            _hud_append_live(u"{0} [BRIDGE] ← {1} OK".format(_ts_end, _safe_hud_unicode(action)))
     except Exception as ex:
+        err_u = _safe_hud_unicode(ex)
         item.response = {
             "id": req_id,
             "ok": False,
             "action": action,
-            "error": _sanitize_bmp(str(ex)),
-            "traceback": _sanitize_bmp(traceback.format_exc()),
+            "error": err_u,
+            "traceback": _safe_hud_unicode(traceback.format_exc()),
         }
+        if action not in ("log_event", "hud_status", "get_status", "ping"):
+            _ts_end = System.DateTime.UtcNow.ToString("HH:mm:ss")
+            _hud_append_live(u"{0} [BRIDGE] ← {1} ERR: {2}".format(_ts_end, _safe_hud_unicode(action), err_u[:80]))
     finally:
+        if _HUD_FORM is not None and not _HUD_FORM.IsDisposed and hasattr(_HUD_FORM, "RefreshLog"):
+            try:
+                _HUD_FORM.RefreshLog(_HUD_RUN_DIR)
+            except Exception:
+                pass
         if not _HUMAN_HOLD:
             _set_hud_status(
                 u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT),
@@ -1925,6 +1973,7 @@ class CopilotHudForm(WinForms.Form):
         self._log_lines = []
         self._last_rendered_log = ""
         self._last_waiting_slot = ""
+        self._last_held = False
         self._dragging = False
         self._drag_offset = Drawing.Point(0, 0)
 
@@ -2013,7 +2062,18 @@ class CopilotHudForm(WinForms.Form):
         _perform_hud_continue(_HUD_RUN_DIR)
 
     def RefreshControls(self, run_dir, held):
-        self.HoldButton.Text = u"恢复 AI (解除独占)" if held else u"Pause AI (人工独占)"
+        held_b = bool(held)
+        if held_b != self._last_held:
+            self._last_held = held_b
+            self.HoldButton.Text = u"恢复 AI (解除独占)" if held_b else u"Pause AI (人工独占)"
+            if held_b:
+                self.StatusLabel.Text = u"人工独占中 (Pause AI) | 队列已挂起"
+                self.BackColor = Drawing.Color.FromArgb(254, 243, 199)
+                self.AppendLiveLog(u"[PAUSE] 人工独占已开启 (Pause AI)")
+            else:
+                self.StatusLabel.Text = u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT)
+                self.BackColor = Drawing.Color.FromArgb(226, 245, 233)
+                self.AppendLiveLog(u"[IRQ] 人工独占已解除，恢复 AI 调度")
         has_pause = False
         waiting_slot = ""
         if run_dir and os.path.isdir(run_dir):
@@ -2031,8 +2091,36 @@ class CopilotHudForm(WinForms.Form):
             self._last_waiting_slot = waiting_slot
             self.StatusLabel.Text = _sanitize_bmp(u"暂停等待确认: {0} | 请在 GUI 检查后点击「继续」".format(waiting_slot))
             self.BackColor = Drawing.Color.FromArgb(219, 234, 254)
-        elif not has_pause:
+        elif not has_pause and self._last_waiting_slot:
             self._last_waiting_slot = ""
+            if not held:
+                self.StatusLabel.Text = u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT)
+                self.BackColor = Drawing.Color.FromArgb(226, 245, 233)
+
+    def _render_log_lines(self):
+        if len(self._log_lines) > 40:
+            self._log_lines = self._log_lines[-40:]
+        rendered = "\r\n".join(self._log_lines)
+        if rendered != self._last_rendered_log:
+            self._last_rendered_log = rendered
+            self.LogBox.Text = rendered
+            if self.LogBox.IsHandleCreated:
+                self.LogBox.SelectionStart = len(rendered)
+                self.LogBox.SelectionLength = 0
+                self.LogBox.ScrollToCaret()
+            self.LogBox.Refresh()
+
+    def AppendLiveLog(self, line):
+        clean = _safe_hud_unicode(line).replace("\x00", "").rstrip()
+        if not clean:
+            return
+        if any(m in clean for m in _HUD_NEW_ROUND_MARKERS):
+            self._log_lines = []
+        self._log_lines.append(clean)
+        if _extract_step_line_token(clean):
+            self.StepLabel.Text = _sanitize_bmp(u"步骤: " + clean[:90])
+            self.StepLabel.Refresh()
+        self._render_log_lines()
 
     def RefreshLog(self, run_dir):
         if not run_dir or not os.path.isdir(run_dir):
@@ -2044,7 +2132,6 @@ class CopilotHudForm(WinForms.Form):
             if log_path != self._log_file_path:
                 self._log_file_path = log_path
                 self._log_byte_offset = 0
-                self._log_lines = []
                 self._last_rendered_log = ""
             file_size = os.path.getsize(log_path)
             if file_size < self._log_byte_offset:
@@ -2069,14 +2156,8 @@ class CopilotHudForm(WinForms.Form):
                 self._log_lines.append(clean)
                 if _extract_step_line_token(clean):
                     self.StepLabel.Text = _sanitize_bmp(u"步骤: " + clean[:90])
-            if len(self._log_lines) > 40:
-                self._log_lines = self._log_lines[-40:]
-            rendered = "\r\n".join(self._log_lines)
-            if rendered != self._last_rendered_log:
-                self._last_rendered_log = rendered
-                self.LogBox.Text = rendered
-                self.LogBox.SelectionStart = len(rendered)
-                self.LogBox.ScrollToCaret()
+                    self.StepLabel.Refresh()
+            self._render_log_lines()
         except Exception:
             pass
 
