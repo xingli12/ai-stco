@@ -9,6 +9,7 @@ description: Use when converting read-only ECAD .sip layout files to .anf neutra
 
 - **Explicit `ecad_python` resolution (never blind `sys.executable`):** Resolves `--ecad-python` → `config["ecad_python"]` → `ECAD_PYTHON` env → known conda/AEDT paths; fails closed with `ECAD_PYTHON_NOT_CONFIGURED` if missing.
 - **Customer `.sip` read-only:** Records SHA-256 fingerprint and writes outputs strictly to `--out-dir`.
+- **Verification status:** Offline/mock `check_all.py` passes (`rc=0`); live AEDT/SIwave `.sip → .anf` conversion has **not yet been verified on real customer ECAD files** (`待主线复测`).
 
 ## Usage
 

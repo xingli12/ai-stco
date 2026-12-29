@@ -177,6 +177,12 @@ class TestAnsysBridgeAndSDK(unittest.TestCase):
         # Hard rule: RefreshMaterials() freezes Mechanical 2020R2 UI and must never be called
         self.assertNotIn("RefreshMaterials(", wbjn_src)
 
+        # Security contract: token auth & ALLOW_CUSTOM_EXEC gate must stay wired
+        self.assertIn("ANSYS_BRIDGE_TOKEN", wbjn_src)
+        self.assertIn("Unauthorized", wbjn_src)
+        self.assertIn("ANSYS_BRIDGE_ALLOW_CUSTOM_EXEC", wbjn_src)
+        self.assertIn("CUSTOM_EXEC_DISABLED", wbjn_src)
+
         sc_sip_path = os.path.join(REPO_ROOT, "ansys_bridge", "templates", "sc_create_sip_1q.py")
         self.assertTrue(os.path.isfile(sc_sip_path), "Missing templates/sc_create_sip_1q.py")
 

@@ -1,5 +1,7 @@
 # Ansys 2020 R2 人机共建（Human-in-the-Loop）自动化仿真技术方案
 
+> **文档范围说明**：本文档描述的是项目早期基于悬臂梁 Demo 验证的**底层非阻塞通信桥最小可行性方案（PoC）**。当前封装翘曲主业务（`skills/`、`kb/`、`wb_atoms.py`、`calib_direct.py` 等）的最新架构与真机验证证据请参见 `docs/rebuild/REBUILD_OPTIMIZATION_REPORT_2026-12-29.md`、`docs/LIVE_VERIFICATION_REPORT_2026-12-29.md`、`kb/README.md` 与各 `skills/*/SKILL.md`。
+
 ## 1. 项目目标与版本边界
 
 ### 1.1 核心诉求
@@ -73,7 +75,7 @@ Ansys 2020 R2 的所有核心 API（`GetAllSystems()`、`engData.GetMaterials()`
 1. 如果在后台线程直接调用 Ansys API，会抛出跨线程异常或导致 Workbench 闪退；
 2. 如果在主线程阻塞等待网络 Socket，会导致界面消息泵停摆（窗口卡死）。
 
-**本方案在 [bridge_server.wbjn](file:///Users/MBP/workspace/ai/ai-stco/ansys_bridge/bridge_server.wbjn) 中的解法：**
+**本方案在 [bridge_server.wbjn](../ansys_bridge/bridge_server.wbjn) 中的解法：**
 * **网络收发与等待全部下沉至 `.NET` 后台线程**：`TcpListener` 接收到外部 JSON 指令后，将其封装为包含 `ManualResetEvent` 信号量的 `BridgeRequestItem`，压入 `.NET` 原生 `ConcurrentQueue`，随后在**后台线程**调用 `done_event.WaitOne()` 挂起等待结果。
 * **API 执行严格收口至 `System.Windows.Forms.Timer`**：`Timer` 绑定在 Workbench 主窗口消息循环上，每 `200ms` 触发一次 `_on_ui_timer_tick`。无指令时单次检查队列耗时 `< 0.1ms`，用户拖拽窗口、编辑 Engineering Data 表格完全无感；有指令时在主线程安全执行并唤醒 `done_event.Set()` 将结果回写给客户端。
 
@@ -128,7 +130,7 @@ sequenceDiagram
 
 1. **`ImportError: No module named json` 问题**
    * **现象**：标准安装的 Ansys 2020 R2 内置 IronPython 2.7 往往未挂载完整的 CPython `Lib` 目录，直接 `import json` 会报错。
-   * **对策**：在 [bridge_server.wbjn](file:///Users/MBP/workspace/ai/ai-stco/ansys_bridge/bridge_server.wbjn) 以及下发给 SpaceClaim / Mechanical 的子脚本中，统一引入了 `.NET Framework` 原生自带的 `System.Web.Script.Serialization.JavaScriptSerializer` 作为兜底序列化引擎，并编写了 `_to_pure_python()` 将 `.NET Dictionary/ArrayList` 递归还原为原生 Python 字典与列表，**100% 免配置即插即用**。
+   * **对策**：在 [bridge_server.wbjn](../ansys_bridge/bridge_server.wbjn) 以及下发给 SpaceClaim / Mechanical 的子脚本中，统一引入了 `.NET Framework` 原生自带的 `System.Web.Script.Serialization.JavaScriptSerializer` 作为兜底序列化引擎，并编写了 `_to_pure_python()` 将 `.NET Dictionary/ArrayList` 递归还原为原生 Python 字典与列表，**100% 免配置即插即用**。
 2. **`.NET Encoding.UTF8` 默认写入 BOM 头导致 Python 3 解析报错**
    * **现象**：`.NET` 的 `Encoding.UTF8` 默认会在流开头插入 `0xEF 0xBB 0xBF` 字节序标记，导致外部标准 `json.loads` 报 `Unexpected UTF-8 BOM`。
    * **对策**：服务端显式构造 `UTF8Encoding(False)`（无 BOM UTF-8），同时客户端使用 `"utf-8-sig"` 解码双重防护。
@@ -214,7 +216,7 @@ ai-stco/
 
 ### 场景 A：在同一台 Windows 工作站上运行验证
 1. 将本项目文件夹拷贝至安装有 **Ansys 2020 R2** 的 Windows 电脑（路径尽量避免特殊符号，例如 `D:\ai-stco`）。
-2. 双击运行 [start_ansys_2020r2_bridge.bat](file:///Users/MBP/workspace/ai/ai-stco/start_ansys_2020r2_bridge.bat)：
+2. 双击运行 [start_ansys_2020r2_bridge.bat](../start_ansys_2020r2_bridge.bat)：
    * 等待 Ansys Workbench 2020 R2 主界面打开；
    * 观察屏幕右上角出现绿色悬浮窗：**`空闲 (人机共建就绪) | 监听端口: 18080`**。
 3. 打开 Windows 终端（CMD 或 PowerShell，需安装任意 Python 3.8+，无需 `pip install` 任何第三方包）：
@@ -253,4 +255,4 @@ ai-stco/
 当 PoC 验证通过后，可按以下三步平滑升级为正式工程产品：
 1. **封装为开机自启 ACT 插件（免 `.bat` 启动）**：编写一个 15 行的 `extension.xml`（`<interface context="Project">`），在 `oninit` 钩子中加载 `bridge_server.wbjn` 的 `start_bridge()`，安装到 `%AppData%\Ansys\v202\ACT\extensions`，即可让用户平时正常双击桌面 Workbench 图标启动时自动挂载 AI 通信桥。
 2. **扩充领域原子工具库**：围绕你们团队的具体业务场景（如非线性接触、螺栓预紧、模态/谐响应、疲劳校核、参数化尺寸驱动），在 `ACTION_HANDLERS` 中沉淀 20~40 个经过 2020 R2 实测的原子函数，彻底消除大模型裸写冷门 API 的出错率。
-3. **接入 MCP Server / Agent 对话界面**：[ansys_client.py](file:///Users/MBP/workspace/ai/ai-stco/ai_controller/ansys_client.py) 底部的 `get_llm_tool_schemas()` 已按标准 Function Calling 格式定义，可直接包装为 FastMCP 工具或接入企业内部 Copilot 侧边栏，实现自然语言对话式人机协同仿真。
+3. **接入 MCP Server / Agent 对话界面**：[ansys_client.py](../ai_controller/ansys_client.py) 底部的 `get_llm_tool_schemas()` 已按标准 Function Calling 格式定义，可直接包装为 FastMCP 工具或接入企业内部 Copilot 侧边栏，实现自然语言对话式人机协同仿真。
