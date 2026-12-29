@@ -1906,13 +1906,14 @@ def _extract_step_line_token(line):
 
 
 class CopilotHudForm(WinForms.Form):
-    """Lightweight non-modal HUD with StepLabel, 40-line incremental LogBox, Pause AI, and Continue button."""
+    """Lightweight non-modal resizable/draggable HUD with StepLabel, 40-line LogBox, Pause AI, and Continue button."""
     def __init__(self):
         WinForms.Form.__init__(self)
         self.Text = u"Ansys 2020 R2 人机共建桥 (AI Co-Pilot Bridge)"
         self.Width = 440
         self.Height = 290
-        self.FormBorderStyle = WinForms.FormBorderStyle.FixedToolWindow
+        self.MinimumSize = Drawing.Size(380, 220)
+        self.FormBorderStyle = WinForms.FormBorderStyle.SizableToolWindow
         self.TopMost = True
         self.StartPosition = WinForms.FormStartPosition.Manual
         screen = WinForms.Screen.PrimaryScreen.WorkingArea
@@ -1924,20 +1925,29 @@ class CopilotHudForm(WinForms.Form):
         self._log_lines = []
         self._last_rendered_log = ""
         self._last_waiting_slot = ""
+        self._dragging = False
+        self._drag_offset = Drawing.Point(0, 0)
+
+        top_lr = WinForms.AnchorStyles.Top | WinForms.AnchorStyles.Left | WinForms.AnchorStyles.Right
+        all_sides = top_lr | WinForms.AnchorStyles.Bottom
 
         lbl = WinForms.Label()
         lbl.Location = Drawing.Point(10, 6)
-        lbl.Size = Drawing.Size(410, 38)
+        lbl.Size = Drawing.Size(404, 38)
+        lbl.Anchor = top_lr
         lbl.Font = Drawing.Font("Microsoft YaHei UI", 9.0)
+        lbl.Cursor = WinForms.Cursors.SizeAll
         lbl.Text = u"空闲 (人机共建就绪) | 监听端口: {0}\n你可随时手动编辑 Engineering Data / 几何 / 模型".format(BRIDGE_PORT)
         self.Controls.Add(lbl)
         self.StatusLabel = lbl
 
         step_lbl = WinForms.Label()
         step_lbl.Location = Drawing.Point(10, 46)
-        step_lbl.Size = Drawing.Size(410, 20)
+        step_lbl.Size = Drawing.Size(404, 20)
+        step_lbl.Anchor = top_lr
         step_lbl.Font = Drawing.Font("Microsoft YaHei UI", 8.5, Drawing.FontStyle.Bold)
         step_lbl.BackColor = Drawing.Color.FromArgb(241, 245, 249)
+        step_lbl.Cursor = WinForms.Cursors.SizeAll
         step_lbl.Text = u"当前步骤: 等待任务启动..."
         self.Controls.Add(step_lbl)
         self.StepLabel = step_lbl
@@ -1946,6 +1956,7 @@ class CopilotHudForm(WinForms.Form):
         btn_hold.Text = u"Pause AI (人工独占)"
         btn_hold.Location = Drawing.Point(10, 72)
         btn_hold.Size = Drawing.Size(195, 26)
+        btn_hold.Anchor = WinForms.AnchorStyles.Top | WinForms.AnchorStyles.Left
         btn_hold.Click += self._on_toggle_hold
         self.Controls.Add(btn_hold)
         self.HoldButton = btn_hold
@@ -1953,7 +1964,8 @@ class CopilotHudForm(WinForms.Form):
         btn_cont = WinForms.Button()
         btn_cont.Text = u"继续 (Continue)"
         btn_cont.Location = Drawing.Point(215, 72)
-        btn_cont.Size = Drawing.Size(205, 26)
+        btn_cont.Size = Drawing.Size(199, 26)
+        btn_cont.Anchor = top_lr
         btn_cont.Enabled = False
         btn_cont.Click += self._on_continue_click
         self.Controls.Add(btn_cont)
@@ -1961,7 +1973,8 @@ class CopilotHudForm(WinForms.Form):
 
         log_box = WinForms.TextBox()
         log_box.Location = Drawing.Point(10, 104)
-        log_box.Size = Drawing.Size(410, 145)
+        log_box.Size = Drawing.Size(404, 140)
+        log_box.Anchor = all_sides
         log_box.Multiline = True
         log_box.ReadOnly = True
         log_box.WordWrap = False
@@ -1971,7 +1984,27 @@ class CopilotHudForm(WinForms.Form):
         self.Controls.Add(log_box)
         self.LogBox = log_box
 
+        # Allow dragging the HUD window directly from the form background or status/step banners
+        for ctrl in (self, lbl, step_lbl):
+            ctrl.MouseDown += self._on_drag_start
+            ctrl.MouseMove += self._on_drag_move
+            ctrl.MouseUp += self._on_drag_end
+
         self.FormClosing += self._on_closing
+
+    def _on_drag_start(self, sender, args):
+        if args.Button == WinForms.MouseButtons.Left:
+            self._dragging = True
+            scr = sender.PointToScreen(args.Location)
+            self._drag_offset = Drawing.Point(scr.X - self.Location.X, scr.Y - self.Location.Y)
+
+    def _on_drag_move(self, sender, args):
+        if self._dragging:
+            scr = sender.PointToScreen(args.Location)
+            self.Location = Drawing.Point(scr.X - self._drag_offset.X, scr.Y - self._drag_offset.Y)
+
+    def _on_drag_end(self, sender, args):
+        self._dragging = False
 
     def _on_toggle_hold(self, sender, args):
         tool_set_human_hold({"held": not _HUMAN_HOLD})
