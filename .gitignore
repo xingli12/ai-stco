@@ -20,3 +20,5 @@ Thumbs.db
 # Local review reference exports (do not commit)
 docs/封装翘曲仿真审查.md
 docs/封装翘曲仿真审查.pdf
+docs/rebuild/rebuild.md
+docs/rebuild/以Gemini重构版为骨架合并原skill-缺口清单细节版.md
