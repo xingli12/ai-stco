@@ -25,9 +25,9 @@ Q_QUALIFICATION_TABLE: Dict[str, Dict[str, str]] = {
         "prohibited": "Absolute warpage comparison against measured parts.",
     },
     "Q2": {
-        "name": "Calibrated Single-Temp / Partial",
-        "criteria": "Calibrated at one temperature point OR forced DOE override (FORCED_BY_USER).",
-        "allowed_claims": "Calibrated temperature point trend within tested package family.",
+        "name": "Calibrated Single-Temp / Partial or Forced DOE",
+        "criteria": "Calibrated at one temperature point OR forced DOE override (FORCED_BY_USER; 未通过门禁，仅相对比较).",
+        "allowed_claims": "Calibrated temperature point trend or relative DOE comparison (forced override must disclose gate bypass).",
         "prohibited": "Cross-temperature or unverified substrate extrapolation.",
     },
     "Q3": {
@@ -56,7 +56,7 @@ def determine_qualification_level(
     if source != "real_solve":
         return "Q0"
     if doe_state in ("FORCED_BY_USER", "FORCED_BY_USER(VERIFY_FAIL)"):
-        return "Q2" if converged_all else "Q1"
+        return "Q2"
     if converged_all and verify_ok:
         return "Q4" if has_mesh_convergence else "Q3"
     if converged_all:
@@ -90,6 +90,7 @@ def _self_test() -> int:
     assert determine_qualification_level("mock", True, True, "FINAL") == "Q0"
     assert determine_qualification_level("real_solve", True, True, "FINAL") == "Q3"
     assert determine_qualification_level("real_solve", True, False, "FORCED_BY_USER(VERIFY_FAIL)") == "Q2"
+    assert determine_qualification_level("real_solve", False, False, "FORCED_BY_USER") == "Q2"
     assert "Q0" in render_standard_statement_md("Q1") and "Q4" in render_standard_statement_md("Q1")
     print("[PASS] statement self-test")
     return 0

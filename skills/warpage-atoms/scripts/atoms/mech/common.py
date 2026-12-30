@@ -43,23 +43,60 @@ def _length_unit_to_mm_factor(unit_str):
 def _quantity_to_um(q_obj):
     return float(q_obj.Value) * _length_unit_to_um_factor(getattr(q_obj, "Unit", "mm"))
 
-def _iter_active_solid_bodies():
+def _iter_active_solid_bodies_with_diag():
+    """
+    Safely traverse Model.Geometry.Children (Ansys 2020 R2):
+    - Model.Geometry.Children may contain Parts (with .Children), direct Bodies,
+      non-solid Surfaces, or bare DataModelObject placeholders (no .Children, e.g. after External Data -> Model).
+    - Returns (active_solids, skipped_non_solids) where active_solids is [(0-based solid_idx, body), ...].
+    """
     out = []
+    skipped = []
     idx = 0
-    for part in Model.Geometry.Children:
-        for body in part.Children:
-            is_sup = bool(getattr(body, "Suppressed", False))
-            if is_sup:
-                continue
+
+    def _check_body(body):
+        if bool(getattr(body, "Suppressed", False)):
+            return False
+        if not hasattr(body, "GetGeoBody"):
+            skipped.append({"name": str(getattr(body, "Name", "")), "reason": "NO_GETGEOBODY"})
+            return False
+        try:
+            gb = body.GetGeoBody()
+            if gb is None:
+                skipped.append({"name": str(getattr(body, "Name", "")), "reason": "NULL_GEOBODY"})
+                return False
+            btype = str(getattr(gb, "BodyType", ""))
+            if "Solid" not in btype:
+                skipped.append({"name": str(getattr(body, "Name", "")), "reason": "NON_SOLID:" + btype})
+                return False
+        except Exception as ex:
+            skipped.append({"name": str(getattr(body, "Name", "")), "reason": "GEOBODY_ERR:" + str(ex)})
+            return False
+        return True
+
+    def _visit(node, depth):
+        if node is None or depth > 5:
+            return
+        kids = getattr(node, "Children", None)
+        if kids is not None:
             try:
-                gb = body.GetGeoBody()
-                btype = str(gb.BodyType)
-                if "Solid" not in btype:
-                    continue
+                kids_list = list(kids)
             except Exception:
-                pass
-            out.append((idx, body))
-            idx += 1
+                kids_list = []
+            if kids_list:
+                for ch in kids_list:
+                    _visit(ch, depth + 1)
+                return
+        if _check_body(node):
+            out.append((len(out), node))
+
+    geo_kids = getattr(getattr(Model, "Geometry", None), "Children", None) or []
+    for item in list(geo_kids):
+        _visit(item, 0)
+    return out, skipped
+
+def _iter_active_solid_bodies():
+    out, _skipped = _iter_active_solid_bodies_with_diag()
     return out
 
 def _all_solid_body_selection():

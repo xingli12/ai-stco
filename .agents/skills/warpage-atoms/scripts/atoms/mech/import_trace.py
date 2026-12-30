@@ -19,7 +19,8 @@ def _run_slot(cfg):
     weak_mode = str(bnd.get("weak_springs", "On")).strip().lower()
 
     # 1. Analysis steps, Environment Temperature (Tref), and Weak Springs
-    analysis.AnalysisSettings.NumberOfSteps = 1
+    num_steps = int(bnd.get("number_of_steps", 1))
+    analysis.AnalysisSettings.NumberOfSteps = max(1, num_steps)
     analysis.EnvironmentTemperature = Quantity("%.10g [C]" % tref_c)
     if weak_mode == "on":
         analysis.AnalysisSettings.WeakSprings = WeakSpringsType.On
@@ -184,12 +185,24 @@ def _run_slot(cfg):
         if isinstance(sub_m, dict):
             for k, v in sub_m.items():
                 body_map[str(k)] = str(v)
-    active_bodies = _iter_active_solid_bodies()
+    active_bodies, skipped_non_solids = _iter_active_solid_bodies_with_diag()
     assigned_records = []
     verified_count = 0
     unread_count = 0
     mismatches = []
     mapped_total = 0
+    numeric_map_keys = [k for k in body_map.keys() if str(k).isdigit()]
+    index_warnings = []
+    if numeric_map_keys and skipped_non_solids:
+        index_warnings.append(
+            "NUMERIC_BODY_MAP_WITH_NON_SOLID_BODIES: body_map uses 0-based active-solid-only indices "
+            "(excluding %d non-solid/Surface objects); verify indices or use exact body names." % len(skipped_non_solids)
+        )
+    if numeric_map_keys and len(numeric_map_keys) != len(active_bodies):
+        index_warnings.append(
+            "NUMERIC_BODY_MAP_COUNT_DIFF: %d numeric keys vs %d active solid bodies."
+            % (len(numeric_map_keys), len(active_bodies))
+        )
 
     for (b_idx, body) in active_bodies:
         b_name = str(body.Name)
@@ -211,11 +224,11 @@ def _run_slot(cfg):
                 state = "MATCH"
             else:
                 state = "MISMATCH"
-                mismatches.append({"body": b_name, "expected": str(expected), "actual": actual})
-            assigned_records.append({"body": b_name, "expected": str(expected), "actual": actual, "state": state})
+                mismatches.append({"body_index": b_idx, "body": b_name, "expected": str(expected), "actual": actual})
+            assigned_records.append({"body_index": b_idx, "body": b_name, "expected": str(expected), "actual": actual, "state": state})
         else:
             actual = str(getattr(body, "Material", "") or "").strip()
-            assigned_records.append({"body": b_name, "expected": None, "actual": actual, "state": "UNMAPPED"})
+            assigned_records.append({"body_index": b_idx, "body": b_name, "expected": None, "actual": actual, "state": "UNMAPPED"})
 
     if mismatches or (mapped_total == 0 and len(body_map) > 0):
         mat_verdict = "MISMATCH"
@@ -272,6 +285,9 @@ def _run_slot(cfg):
         "tree_dump": tree_dump,
         "material_audit_verdict": mat_verdict,
         "material_records": assigned_records,
+        "active_solid_count": len(active_bodies),
+        "skipped_non_solid_bodies": skipped_non_solids,
+        "body_map_index_warnings": index_warnings,
         "thermal_condition": {
             "action": tc_action,
             "temp_c": temp_c,

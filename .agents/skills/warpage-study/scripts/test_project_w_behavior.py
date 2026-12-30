@@ -555,6 +555,256 @@ class TestProjectWBehaviorRound2(unittest.TestCase):
         e4 = CD.validate_direct_cfg({"temps_c": []})
         self.assertTrue(any("temps_c" in e for e in e4), e4)
 
+    # ------------------------------------------------------------------
+    # #14, #21-#28, P0-1, P0-2: Live-feedback gap regression coverage
+    # ------------------------------------------------------------------
+    def test_issue14_geometry_tree_with_bare_DataModelObject_and_Surface(self) -> None:
+        if SB is None:
+            return
+        # Execute the exact _iter_active_solid_bodies_with_diag helper in Python against a mock Model tree
+        # containing: Part(18 solids + 1 Surface) + bare DataModelObject (no .Children attribute)
+        from atoms.mech.common import MECH_COMMON_CODE
+
+        class _Geo:
+            def __init__(self, btype: str, gid: int) -> None:
+                self.BodyType = btype
+                self.Id = gid
+
+        class _Body:
+            def __init__(self, name: str, btype: str, gid: int, sup: bool = False) -> None:
+                self.Name = name
+                self.Suppressed = sup
+                self._geo = _Geo(btype, gid)
+
+            def GetGeoBody(self) -> _Geo:
+                return self._geo
+
+        class _Part:
+            def __init__(self, children: List[Any]) -> None:
+                self.Name = "Part_Pkg"
+                self.Children = children
+
+        class _BareDataModelObject:
+            # Deliberately has NO .Children and NO .GetGeoBody (exact 2020 R2 External Data -> Model crash!)
+            Name = "ImportedTracePlaceholder"
+
+        part_kids = [_Body(f"Solid_{i}", "GeoBodySolid", i) for i in range(18)]
+        part_kids.insert(2, _Body("Surface_2", "GeoBodySheet", 999))
+        mock_model = type("Model", (), {"Geometry": type("Geom", (), {"Children": [_Part(part_kids), _BareDataModelObject()]})()})()
+
+        # Extract only _iter_active_solid_bodies_with_diag from MECH_COMMON_CODE (avoid IronPython clr import)
+        start = MECH_COMMON_CODE.index("def _iter_active_solid_bodies_with_diag():")
+        end = MECH_COMMON_CODE.index("def _all_solid_body_selection():")
+        ns: Dict[str, Any] = {"Model": mock_model}
+        exec(MECH_COMMON_CODE[start:end], ns)
+        solids, skipped = ns["_iter_active_solid_bodies_with_diag"]()
+        self.assertEqual(len(solids), 18)
+        self.assertEqual([idx for idx, _ in solids], list(range(18)))
+        self.assertEqual(len(skipped), 2)  # 1 Surface + 1 bare DataModelObject
+
+    def test_issue21_direct_build_scdoc_and_materials_xml_with_hud_and_log(self) -> None:
+        import direct_build as DB
+
+        sc1 = os.path.join(self.tmpdir, "leg1.scdoc")
+        sc2 = os.path.join(self.tmpdir, "leg2.scdoc")
+        xml_p = os.path.join(self.tmpdir, "cust_mats.xml")
+        for fp in (sc1, sc2, xml_p):
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write("MOCK")
+
+        calls: List[str] = []
+
+        class _BuildBridge:
+            def __init__(self) -> None:
+                self._n = 0
+                self._chain: List[str] = []
+
+            def hud_status(self, **kw: Any) -> Dict[str, Any]:
+                calls.append("hud_status")
+                return {"ok": True}
+
+            def create_static_structural(self, display_name: str = "SS") -> Dict[str, Any]:
+                nm = f"SYS {self._n}" if self._n > 0 else "SYS"
+                self._n += 1
+                calls.append(f"create_ss:{nm}")
+                return {"system_name": nm}
+
+            def import_geometry_file(self, geometry_path: str, system_name: str = "SYS") -> Dict[str, Any]:
+                calls.append(f"import_geom:{system_name}")
+                return {"imported": True}
+
+            def share_ed_chain(self, system_names: List[str]) -> Dict[str, Any]:
+                self._chain = list(system_names)
+                calls.append("share_ed_chain")
+                return {"links": [{"from": system_names[0], "to": system_names[1]}]}
+
+            def ed_import_xml(self, xml_path: str, system_name: str = "SYS") -> Dict[str, Any]:
+                calls.append(f"ed_import_xml:{system_name}")
+                return {"imported": True, "added_materials": ["MOLD_COMP"]}
+
+            def refresh_models(self, system_names: List[str]) -> Dict[str, Any]:
+                calls.append("refresh_models")
+                return {"refreshed": system_names, "count": len(system_names)}
+
+            def save_project(self, wbpj_path: str, overwrite: bool = True) -> Dict[str, Any]:
+                calls.append("save_project")
+                os.makedirs(os.path.dirname(wbpj_path), exist_ok=True)
+                xml = (
+                    '<WorkbenchProject>'
+                    '<System name="SYS"><Component name="Engineering Data" /></System>'
+                    '<System name="SYS 1"><Component name="Engineering Data"><DataSharedFrom System="SYS" /></Component></System>'
+                    '</WorkbenchProject>'
+                )
+                with open(wbpj_path, "w", encoding="utf-8") as wf:
+                    wf.write(xml)
+                return {"saved": True, "wbpj_path": wbpj_path}
+
+        out_wbpj = os.path.join(self.tmpdir, "build21", "proj21.wbpj")
+        rep = DB.build_multi_direct_project(
+            legs=[{"leg": "leg_039", "scdoc_path": sc1}, {"leg": "leg_042", "scdoc_path": sc2}],
+            out_wbpj=out_wbpj,
+            bridge=_BuildBridge(),
+            materials_xml=xml_p,
+        )
+        self.assertEqual(rep["status"], "PASS")
+        self.assertEqual(len(rep["geometry_imports"]), 2)
+        self.assertIsNotNone(rep["materials_xml_imported"])
+        self.assertTrue(os.path.isfile(rep["run_log_path"]))
+        self.assertIn("ed_import_xml:SYS", calls)
+        self.assertIn("refresh_models", calls)
+        self.assertIn("hud_status", calls)
+
+    def test_issue22_23_24_25_verify_restore_q2_and_strict_exit(self) -> None:
+        # #22 verify persistence + report verify section + phase col in CSV; #23 restore negative case
+        cte_val = {"v": 18.0}
+        tamper_restore = {"flag": False}
+
+        def _snap(mat: str) -> Dict[str, Any]:
+            val = 99.0 if tamper_restore["flag"] else cte_val["v"]
+            return {"tref_c": 175.0, "secant_cte_table": [{"temp_c": 30.0, "cte_per_c": val * 1e-6}]}
+
+        def _set_cte(mat: str, t: float, c: float) -> Dict[str, Any]:
+            cte_val["v"] = float(c)
+            return {"updated": True}
+
+        def _solve(leg: str, t: float, m: str, c: float, r: int, p: bool, od: str) -> Dict[str, Any]:
+            # cal leg converges; verify leg intentionally FAILS (sim=50 vs meas=40)
+            return {"status": "PASS", "uz_range_um": 42.5 if leg == "leg_cal" else 50.0}
+
+        cfg = {
+            "measured_source": "Shadow Moire",
+            "temps_c": [30.0],
+            "tref_c": 175.0,
+            "tol_um": 1.0,
+            "cal_legs": ["leg_cal"],
+            "verify_legs": ["leg_ver"],
+            "doe_legs": ["leg_doe"],
+            "tunables_by_temp": {"30": "MOLD_COMP"},
+            "baseline_cte_ppm": {"30": 18.0},
+            "rounds_plan_ppm": {"30": [15.0]},
+            "measured_uz_range_um": {"30": {"leg_cal": 42.5, "leg_ver": 40.0}},
+        }
+        # Auto-capture baseline snapshot (no baseline_snapshots key provided!) + force_doe=True
+        summ = CD.run_direct_study(
+            project_dir=self.proj,
+            direct_cfg=cfg,
+            solve_fn=_solve,
+            ed_set_cte_fn=_set_cte,
+            ed_snapshot_fn=_snap,
+            save_project_fn=lambda: {"saved": True},
+            force_doe=True,
+        )
+        # #22 verify persisted in summary["verify"] & verify_report.json & report.md & CSV phase column
+        self.assertEqual(len(summ["verify"]), 1)
+        self.assertFalse(summ["verify"][0]["passed"])
+        self.assertAlmostEqual(summ["verify"][0]["residual_um"], 10.0)
+        self.assertTrue(os.path.isfile(os.path.join(self.proj, "03_runs", "direct", "verify_report.json")))
+        md = R.build_report_md(summ, source="real_solve")
+        self.assertIn("独立验证腿结果", md)
+        self.assertIn("`leg_ver`", md)
+        self.assertIn("`FAIL`", md)
+        # #24 FORCED_BY_USER -> Q2 consistently
+        self.assertIn("`Q2`", md)
+        with open(os.path.join(self.proj, "03_runs", "direct", "iteration_plan.csv"), encoding="utf-8") as cf:
+            csv_rows = list(csv.DictReader(cf))
+        phases_seen = {r["phase"] for r in csv_rows}
+        self.assertTrue({"cal", "verify", "doe"}.issubset(phases_seen))
+        # #23 auto-captured restore_check verified MOLD_COMP
+        rc_doc = json.load(open(os.path.join(self.proj, "03_runs", "direct", "restore_check.json"), encoding="utf-8"))
+        self.assertEqual(rc_doc["verify_status"], "VERIFIED")
+        self.assertIn("MOLD_COMP", rc_doc["checked_materials"])
+
+        # #25 strict exit codes
+        self.assertEqual(CD.summary_to_exit_code({"overall": "PASS"}, strict=True), 0)
+        self.assertEqual(CD.summary_to_exit_code({"overall": "INVALID_CONFIG"}, strict=False), 2)
+        self.assertEqual(CD.summary_to_exit_code({"overall": "NOT_CONVERGED"}, strict=True), 3)
+        self.assertEqual(CD.summary_to_exit_code({"overall": "SOLVE_FAILED"}, strict=True), 4)
+        self.assertEqual(CD.summary_to_exit_code({"overall": "BLOCKED_LICENSE"}, strict=True), 5)
+        self.assertEqual(CD.summary_to_exit_code({"overall": "RESTORE_MISMATCH"}, strict=True), 6)
+
+    def test_issue27_cli_bad_configs_never_crash_or_touch_bridge(self) -> None:
+        # Run calib_direct.main() on bad configs (including system_map="nan" and temps_c=[30,"x"])
+        bad_cases = [
+            {"temps_c": [], "measured_source": "Shadow Moire"},
+            {"temps_c": [30, "x"], "measured_source": "Shadow Moire"},
+            {"temps_c": [30], "tol_um": -1, "measured_source": "Shadow Moire"},
+            {"temps_c": [30], "tol_um": "abc", "measured_source": "Shadow Moire"},
+            {"temps_c": [30], "system_map": "nan", "measured_source": "Shadow Moire"},
+            {"temps_c": [30], "cal_legs": ["leg_039"], "measured_uz_range_um": {}, "measured_source": "Shadow Moire"},
+        ]
+        st_before = json.load(open(os.path.join(self.proj, "02_state", "state.json"), encoding="utf-8"))
+        for idx, bcfg in enumerate(bad_cases):
+            cfg_p = os.path.join(self.tmpdir, f"bad_{idx}.json")
+            with open(cfg_p, "w", encoding="utf-8") as f:
+                json.dump(bcfg, f)
+            # Live mode with unreachable port 1 -> MUST return rc=2 BEFORE touching bridge!
+            rc = CD.main(["--project", self.proj, "--config", cfg_p, "--port", "1"])
+            self.assertEqual(rc, 2, f"Bad config #{idx} should exit 2")
+            sdoc = json.load(open(os.path.join(self.proj, "03_runs", "direct", "summary.json"), encoding="utf-8"))
+            self.assertEqual(sdoc["overall"], "INVALID_CONFIG")
+        st_after = json.load(open(os.path.join(self.proj, "02_state", "state.json"), encoding="utf-8"))
+        self.assertEqual(st_after["budget"]["consumed"], st_before["budget"]["consumed"])
+
+    def test_P0_2_long_slot_heartbeat_and_hud_tailer(self) -> None:
+        import watch_run as WR
+
+        if WP is None:
+            return
+        run_dir = os.path.join(self.tmpdir, "long_hb")
+        plan = WP.load_default_plan()
+        plan["solver"]["watchdog_interval_s"] = 0.06
+        plan["solver"]["hpc_precheck"] = False
+
+        class _HbBridge:
+            def ping(self) -> Dict[str, Any]:
+                return {"pong": True}
+            def inspect_project(self) -> Dict[str, Any]:
+                return {"systems": [{"name": "SYS"}]}
+            def ed_upsert_material(self, **kw: Any) -> Dict[str, Any]:
+                return {"ok": True}
+            def sync_and_open_mechanical(self, **kw: Any) -> Dict[str, Any]:
+                return {"ok": True}
+            def run_mech_slot(self, slot_name: str, **kw: Any) -> Dict[str, Any]:
+                if slot_name == "import_trace":
+                    return {"slot_data": {"slot_ok": True, "material_audit_verdict": "VERIFIED", "thermal_condition": {"active_count": 1}}}
+                if slot_name == "results":
+                    pts = [[ix * 0.5, iy * 0.5, 0.0, 20.0 - 0.5 * (ix * ix + iy * iy)] for ix in range(5) for iy in range(5)]
+                    with open(os.path.join(run_dir, "surface_nodes.json"), "w", encoding="utf-8") as sf:
+                        json.dump({"nodes": pts}, sf)
+                    return {"slot_data": {"slot_ok": True, "uz_max_um": 20.0, "uz_min_um": 4.0, "uz_range_um": 16.0, "mesh_nodes": 500, "mesh_elements": 80, "thermal_condition_count": 1}}
+                return {"slot_data": {"slot_ok": True}}
+
+        def _slow_ws(**kw: Any) -> Dict[str, Any]:
+            time.sleep(0.22)  # allow >= 2 watchdog heartbeats during solve!
+            return {"channel": "ws", "slot_data": {"slot_ok": True}}
+
+        rc = WP.execute_warpage_plan(plan, run_dir, mock=False, client=_HbBridge(), ws_inject_fn=_slow_ws)
+        self.assertEqual(rc, 0)
+        tailer = WR.IncrementalLogTailer(max_lines=40)
+        polled = tailer.poll(os.path.join(run_dir, "run_log.txt"))
+        hb_lines = [ln for ln in polled["lines"] if "heartbeat" in ln]
+        self.assertGreaterEqual(len(hb_lines), 2, polled["lines"])
+
 
 if __name__ == "__main__":
     unittest.main()

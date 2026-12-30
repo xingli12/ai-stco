@@ -58,6 +58,8 @@ REGISTRY_DATA: Dict[str, Any] = {
                 "body_materials": {"type": "object", "required": False},
                 "layer_materials": {"type": "object", "required": False},
                 "symmetry_type": {"type": "enum", "values": ["Symmetric", "Frictionless"], "default": "Symmetric", "required": False},
+                "weak_springs": {"type": "enum", "values": ["On", "Off", "ProgramControlled"], "default": "On", "required": False},
+                "number_of_steps": {"type": "integer", "range": [1, 10], "default": 1, "required": False},
                 "trace_material": {"type": "string", "default": "Copper", "required": False},
                 "trace_discretization": {"type": "string", "default": "Element", "required": False},
                 "trace_scope_all_bodies": {"type": "boolean", "default": True, "required": False},

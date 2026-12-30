@@ -85,6 +85,25 @@
           "default": "Symmetric",
           "required": false
         },
+        "weak_springs": {
+          "type": "enum",
+          "values": [
+            "On",
+            "Off",
+            "ProgramControlled"
+          ],
+          "default": "On",
+          "required": false
+        },
+        "number_of_steps": {
+          "type": "integer",
+          "range": [
+            1,
+            10
+          ],
+          "default": 1,
+          "required": false
+        },
         "trace_material": {
           "type": "string",
           "default": "Copper",

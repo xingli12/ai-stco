@@ -31,6 +31,7 @@ SELF_TESTS: List[Tuple[str, List[str]]] = [
     ("cases_build.py", ["--self-test"]),
     ("wb_lifecycle.py", ["--self-test"]),
     ("wb_atoms.py", ["--self-test"]),
+    ("ws_inject.py", ["--self-test"]),
     ("gen_registry.py", ["--self-test"]),
     ("atom_runner.py", ["--self-test"]),
     ("warpage_pipeline.py", ["--self-test"]),

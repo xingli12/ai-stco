@@ -114,6 +114,24 @@ def build_report_md(summary: Dict[str, Any], source: str = "real_solve") -> str:
     lines.append(f"- **DOE 三态**：`{summary.get('doe_state')}`")
     lines.append("")
 
+    # Independent verification section (#22)
+    verify_rows = list(summary.get("verify") or [])
+    if verify_rows:
+        lines.append("## 独立验证腿结果（Verify）")
+        lines.append("")
+        lines.append("| Leg | 温度 (℃) | 仿真 UZ (μm) | 实测 UZ (μm) | 残差 (sim-meas, μm) | 判定 |")
+        lines.append("|---|---:|---:|---:|---:|---|")
+        for vr in verify_rows:
+            sim_v = vr.get("sim_uz_range_um")
+            meas_v = vr.get("measured_uz_range_um")
+            res_v = vr.get("residual_um")
+            sim_s = f"{float(sim_v):.4f}" if sim_v is not None else "N/A"
+            meas_s = f"{float(meas_v):.4f}" if meas_v is not None else "N/A"
+            res_s = f"{float(res_v):+.4f}" if res_v is not None else "N/A"
+            verdict_s = "PASS" if vr.get("passed") else "FAIL"
+            lines.append(f"| `{vr.get('leg')}` | {float(vr.get('temp_c', 0)):g} | {sim_s} | {meas_s} | {res_s} | `{verdict_s}` |")
+        lines.append("")
+
     # Physically isolated DOE ranking tables (Review P1 #10)
     doe_rows = list(summary.get("doe_rows") or [])
     if doe_rows:
@@ -147,7 +165,7 @@ def _self_test() -> int:
         ],
     }
     md = build_report_md(sample, source="real_solve")
-    assert "FORCED_BY_USER" in md and "Q1" in md
+    assert "FORCED_BY_USER" in md and "Q2" in md
     print("[PASS] report self-test")
     return 0
 

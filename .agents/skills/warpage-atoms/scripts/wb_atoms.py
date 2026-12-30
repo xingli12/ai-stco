@@ -489,10 +489,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if "--self-test" in raw or "self-test" in raw:
         return _self_test()
     parser = build_parser()
-    args = parser.parse_args(raw)
-    res = atom_dispatch(args.cmd, args)
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("ok", True) else 1
+    cmd_hint = raw[0] if raw else ""
+    try:
+        args = parser.parse_args(raw)
+        cmd_hint = str(getattr(args, "cmd", cmd_hint))
+        res = atom_dispatch(args.cmd, args)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok", True) else 1
+    except SystemExit as se:
+        code = int(se.code) if isinstance(se.code, int) else 1
+        if code != 0:
+            print(json.dumps({"ok": False, "op": cmd_hint, "error": f"CLI_ARGUMENT_ERROR (exit={code})"}, ensure_ascii=False))
+        return code
+    except Exception as ex:
+        print(json.dumps({"ok": False, "op": cmd_hint, "error": f"{type(ex).__name__}: {ex}"}, ensure_ascii=False))
+        return 1
 
 
 def _self_test() -> int:

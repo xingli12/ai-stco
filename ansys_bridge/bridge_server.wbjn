@@ -130,6 +130,14 @@ class BridgeRequestItem(object):
         self.done_event = ManualResetEvent(False)
         self.response = None
         self.cancelled = False
+        self.created_utc = System.DateTime.UtcNow
+        self.ttl_ms = int(payload.get("ttl_ms", payload.get("timeout_ms", 1200000)))
+
+    def is_expired(self):
+        if self.ttl_ms <= 0:
+            return False
+        elapsed_ms = (System.DateTime.UtcNow - self.created_utc).TotalMilliseconds
+        return elapsed_ms > float(self.ttl_ms)
 
     def try_mark_cancelled(self):
         if self.done_event.WaitOne(0):
@@ -1277,6 +1285,12 @@ def tool_run_mech_slot(params):
     if bool(params.get("open_interactive", True)):
         model_container.Edit(Interactive=True)
 
+    if str(slot_name).strip().lower() == "solve" and ("Solve(True)" in str(script_code)) and not bool(params.get("allow_unsafe_bridge_solve", False)):
+        raise RuntimeError(
+            "SOLVE_VIA_SENDCOMMAND_FORBIDDEN: analysis.Solve(True) via WB UI SendCommand deadlocks large 2020 R2 models "
+            "and freezes HUD; use WS injection channel (--channel ws)."
+        )
+
     model_container.SendCommand(Language="Python", Command=script_code)
 
     raw = _read_utf8_file(result_file)
@@ -1775,6 +1789,13 @@ def _on_ui_timer_tick(sender, event_args):
                 _HUD_FORM.RefreshLog(_HUD_RUN_DIR)
             except Exception:
                 pass
+        # Re-assert TopMost every ~5s (25 * 200ms) so HUD stays visible over Ansys windows
+        if _UI_TICK_COUNT % 25 == 0:
+            try:
+                if not _HUD_FORM.TopMost:
+                    _HUD_FORM.TopMost = True
+            except Exception:
+                pass
 
     if _HUMAN_HOLD or _has_visible_modal_dialog():
         return
@@ -1783,7 +1804,13 @@ def _on_ui_timer_tick(sender, event_args):
     if not deq_ok or item is None:
         return
 
-    if getattr(item, "cancelled", False):
+    if getattr(item, "cancelled", False) or (hasattr(item, "is_expired") and item.is_expired()):
+        item.response = {
+            "id": item.payload.get("id", "1"),
+            "ok": False,
+            "action": item.payload.get("action", ""),
+            "error": "REQUEST_EXPIRED_OR_CANCELLED",
+        }
         item.done_event.Set()
         return
 
@@ -1935,7 +1962,7 @@ def _tcp_listener_worker():
                     pass
 
 
-_HUD_STEP_PREFIXES = ("PROG", "SOLVE", "STAGE", "BRIDGE", "ckpt", "ws_save", "PAUSE", "IRQ")
+_HUD_STEP_PREFIXES = ("PROG", "SOLVE", "STAGE", "BRIDGE", "ckpt", "ws_save", "PAUSE", "IRQ", "RESTORE")
 _HUD_NEW_ROUND_MARKERS = ("=== NEW RUN", "=== ROUND", "[STAGE] start", "[PROG] starting")
 
 
@@ -2102,12 +2129,21 @@ class CopilotHudForm(WinForms.Form):
             self._log_lines = self._log_lines[-40:]
         rendered = "\r\n".join(self._log_lines)
         if rendered != self._last_rendered_log:
+            # Preserve scroll position when user scrolled up; auto-follow only when near bottom or initial render
+            was_empty = (not self._last_rendered_log)
+            prev_len = len(self._last_rendered_log)
+            prev_sel = getattr(self.LogBox, "SelectionStart", prev_len)
+            at_bottom = was_empty or (prev_sel >= max(0, prev_len - 120))
             self._last_rendered_log = rendered
             self.LogBox.Text = rendered
             if self.LogBox.IsHandleCreated:
-                self.LogBox.SelectionStart = len(rendered)
-                self.LogBox.SelectionLength = 0
-                self.LogBox.ScrollToCaret()
+                if at_bottom:
+                    self.LogBox.SelectionStart = len(rendered)
+                    self.LogBox.SelectionLength = 0
+                    self.LogBox.ScrollToCaret()
+                else:
+                    self.LogBox.SelectionStart = min(prev_sel, len(rendered))
+                    self.LogBox.SelectionLength = 0
             self.LogBox.Refresh()
 
     def AppendLiveLog(self, line):

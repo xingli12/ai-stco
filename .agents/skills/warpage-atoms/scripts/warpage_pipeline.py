@@ -513,6 +513,7 @@ def execute_warpage_plan(
     manage_wb: bool = False,
     bridge_wbjn: Optional[str] = None,
     resume: bool = False,
+    ws_inject_fn: Optional[Any] = None,
 ) -> int:
     out_dir_abs = os.path.abspath(out_dir)
     result_json_path = os.path.join(out_dir_abs, "result.json")
@@ -576,14 +577,13 @@ def execute_warpage_plan(
             print(f"[FAIL] {e}", file=sys.stderr)
         return EXIT_CONTRACT_ERROR
 
-    channel = str((plan.get("solve") or {}).get("channel") or "bridge").strip().lower()
-    if channel == "ws" and not mock:
-        print(
-            "[FAIL] NOT_IMPLEMENTED: --channel ws is reserved for future non-blocking WS injection; "
-            "use --channel bridge (synchronous SendCommand verified stable on 2020 R2).",
-            file=sys.stderr,
-        )
-        return EXIT_CONTRACT_ERROR
+    channel = str((plan.get("solve") or {}).get("channel") or "ws").strip().lower()
+    if channel == "bridge":
+        # P0-1: On Ansys 2020 R2 large models, solve via WB UI SendCommand deadlocks & freezes HUD.
+        # Force solve slot onto WS injection channel unless explicitly overridden via allow_unsafe_bridge_solve.
+        if not bool((plan.get("solver") or {}).get("allow_unsafe_bridge_solve", False)):
+            channel = "ws"
+            plan.setdefault("solve", {})["channel"] = "ws"
 
     lifecycle_mode = str((plan.get("lifecycle") or {}).get("mode") or "bridge").strip().lower()
     interact_cfg: Dict[str, str] = dict(plan.get("interact") or {})
@@ -1002,10 +1002,8 @@ def execute_warpage_plan(
                     slot_receipts[s_name] = json.load(rf_prev)
                 _log_run("PROG", f"resume skipping completed slot: {s_name}")
                 continue
-            _log_run("SOLVE" if s_name == "solve" else "PROG", f"running slot: {s_name} (system={sys_name})")
+            _log_run("SOLVE" if s_name == "solve" else "PROG", f"running slot: {s_name} (system={sys_name}, channel={'ws' if s_name == 'solve' else 'bridge'})")
             _notify_hud(f"正在执行槽位: {s_name} ({sys_name})", [255, 244, 206])
-            if s_name == "solve" and channel == "ws":
-                raise NotImplementedError("WS injection channel is reserved and not yet implemented; use --channel bridge.")
             if s_name == "solve":
                 req_c_pre = int((plan.get("solver") or {}).get("cores", 4))
                 if req_c_pre > 4 and bool((plan.get("solver") or {}).get("hpc_precheck", True)):
@@ -1045,15 +1043,27 @@ def execute_warpage_plan(
             wd_stop = threading.Event()
             wd_thread: Optional[threading.Thread] = None
             if s_name == "solve":
-                wd_interval = float((plan.get("solver") or {}).get("watchdog_interval_s", 300.0))
+                wd_interval = float((plan.get("solver") or {}).get("watchdog_interval_s", 30.0))
                 wd_stall_s = float((plan.get("solver") or {}).get("watchdog_stall_s", 600.0))
                 wd_solve_out = (plan.get("solver") or {}).get("solve_out_path") or resolve_solve_out_path(wbpj_hint, sys_name)
 
                 def _watchdog_loop() -> None:
                     last_seen = time.time()
                     last_sz = os.path.getsize(wd_solve_out) if (wd_solve_out and os.path.isfile(wd_solve_out)) else -1
-                    while not wd_stop.wait(max(0.05, wd_interval)):
+                    while not wd_stop.wait(max(0.05, min(60.0, wd_interval))):
+                        elapsed_s = int(time.time() - solve_start_ts)
                         cur_sz = os.path.getsize(wd_solve_out) if (wd_solve_out and os.path.isfile(wd_solve_out)) else -1
+                        last_ln = ""
+                        if wd_solve_out and os.path.isfile(wd_solve_out) and cur_sz > 0:
+                            try:
+                                with open(wd_solve_out, "rb") as sof:
+                                    sof.seek(max(0, cur_sz - 512))
+                                    tail_lines = [ln.strip() for ln in sof.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                                    if tail_lines:
+                                        last_ln = tail_lines[-1][:80]
+                            except Exception:
+                                pass
+                        _log_run("SOLVE", f"heartbeat elapsed={elapsed_s}s solve_out_bytes={cur_sz} {('last=' + last_ln) if last_ln else ''}".strip())
                         if cur_sz != last_sz and cur_sz >= 0:
                             last_sz = cur_sz
                             last_seen = time.time()
@@ -1066,14 +1076,37 @@ def execute_warpage_plan(
                 if wd_interval > 0:
                     wd_thread = threading.Thread(target=_watchdog_loop, name="solve_progress_watchdog", daemon=True)
                     wd_thread.start()
-            try:
-                resp = bridge.run_mech_slot(
+
+            def _exec_slot_script(code_to_run: str) -> Dict[str, Any]:
+                if s_name == "solve":
+                    # P0-1: solve slot MUST run via WS injection (never WB UI-thread SendCommand)
+                    if ws_inject_fn is not None:
+                        return ws_inject_fn(
+                            slot_name="solve",
+                            script_code=code_to_run,
+                            result_json_path=slot_out_path,
+                            host=host,
+                            timeout_sec=solve_timeout_sec,
+                        )
+                    import ws_inject as WSI
+                    return WSI.inject_mech_slot_ws(
+                        slot_name="solve",
+                        script_code=code_to_run,
+                        result_json_path=slot_out_path,
+                        host=host,
+                        ws_port=(plan.get("solve") or {}).get("ws_port"),
+                        timeout_sec=solve_timeout_sec,
+                    )
+                return bridge.run_mech_slot(
                     slot_name=s_name,
-                    script_code=script_code,
+                    script_code=code_to_run,
                     result_file=slot_out_path,
                     system_name=sys_name,
                     refresh_model=False,
                 )
+
+            try:
+                resp = _exec_slot_script(script_code)
             except Exception as slot_err:
                 req_cores = int((plan.get("solver") or {}).get("cores", 4))
                 allow_fb = bool((plan.get("solver") or {}).get("allow_safe_core_fallback", False))
@@ -1126,13 +1159,7 @@ def execute_warpage_plan(
                         result_json_path=slot_out_path,
                         extra_paths={"surface_nodes_path": surface_nodes_path},
                     )
-                    resp = bridge.run_mech_slot(
-                        slot_name="solve",
-                        script_code=retry_code,
-                        result_file=slot_out_path,
-                        system_name=sys_name,
-                        refresh_model=False,
-                    )
+                    resp = _exec_slot_script(retry_code)
                 else:
                     if s_name == "solve":
                         setattr(slot_err, "_hpc_info", hpc_info)
@@ -1141,6 +1168,7 @@ def execute_warpage_plan(
                 wd_stop.set()
                 if wd_thread is not None:
                     wd_thread.join(timeout=1.0)
+            _log_run("PROG", f"completed slot: {s_name}")
             slot_receipts[s_name] = resp.get("slot_data") or resp
             _record_checkpoint(s_name, slot_out_path, wbpj_val=wbpj_hint)
             # #14: Early fail-closed right after import_trace when --anf was requested (do NOT waste mesh/solve/results)
@@ -1511,7 +1539,7 @@ def run_pipeline_cli(argv: Sequence[str]) -> int:
     parser.add_argument("--no-auto", dest="auto", action="store_false", help="Pause at interactive slots using waiting_<slot>.flag.")
     parser.add_argument("--autofix", choices=["off", "on"], default="off", help="Allow 1 safe retry (4-core fallback) on HPC license limit.")
     parser.add_argument("--allow-safe-core-fallback", action="store_true", help="Alias for --autofix on.")
-    parser.add_argument("--channel", choices=["bridge", "ws"], default="bridge", help="Mechanical command channel (bridge default; ws fails closed as NOT_IMPLEMENTED).")
+    parser.add_argument("--channel", choices=["ws", "bridge"], default="ws", help="Solve command channel (ws default off WB UI thread; bridge auto-routes solve to ws).")
     parser.add_argument("--manage-wb", action="store_true", help="Launch and gracefully close a dedicated Workbench bridge process.")
     parser.add_argument("--reuse-wbpj", default=None, help="Existing .wbpj project path to open and reuse.")
     parser.add_argument("--manual-geometry", action="store_true", help="Skip auto geometry and wait at mandatory geometry pause.")

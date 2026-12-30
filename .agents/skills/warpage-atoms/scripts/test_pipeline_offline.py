@@ -197,9 +197,16 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         out_no_retry = os.path.join(self.tmpdir, "run_hpc_no_retry")
         b_hpc1 = _HpcCoreFailBridge()
         b_hpc1._current_out_dir = out_no_retry
-        rc_no_retry = WP.execute_warpage_plan(plan, out_no_retry, mock=False, client=b_hpc1)
+        ws_calls1 = [0]
+
+        def _ws_solve1(**kw):
+            ws_calls1[0] += 1
+            return b_hpc1.run_mech_slot(**kw)
+
+        rc_no_retry = WP.execute_warpage_plan(plan, out_no_retry, mock=False, client=b_hpc1, ws_inject_fn=_ws_solve1)
         self.assertEqual(rc_no_retry, 4)
         self.assertEqual(b_hpc1.solve_attempts, 1)
+        self.assertEqual(ws_calls1[0], 1)
 
         # 3. With explicit allow_safe_core_fallback=True -> falls back to 4 cores once & writes autofix_note.json
         plan_fb = json.loads(json.dumps(plan))
@@ -208,17 +215,56 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         out_retry = os.path.join(self.tmpdir, "run_hpc_retry")
         b_hpc2 = _HpcCoreFailBridge()
         b_hpc2._current_out_dir = out_retry
-        rc_retry = WP.execute_warpage_plan(plan_fb, out_retry, mock=False, client=b_hpc2)
+        ws_calls2 = [0]
+
+        def _ws_solve2(**kw):
+            ws_calls2[0] += 1
+            return b_hpc2.run_mech_slot(**kw)
+
+        rc_retry = WP.execute_warpage_plan(plan_fb, out_retry, mock=False, client=b_hpc2, ws_inject_fn=_ws_solve2)
         self.assertEqual(rc_retry, 0)
         self.assertEqual(b_hpc2.solve_attempts, 2)
+        self.assertEqual(ws_calls2[0], 2)
         self.assertTrue(os.path.isfile(os.path.join(out_retry, "autofix_note.json")))
 
-    def test_wiring_scdoc_anf_pause_and_ws_fail_closed(self) -> None:
-        # 1. --channel ws MUST fail closed (exit 2) on non-mock execution
+    def test_wiring_scdoc_anf_pause_and_ws_channel_off_ui_thread(self) -> None:
+        # 1. P0-1: non-mock solve MUST run via WS injector and NEVER appear in bridge.run_mech_slot calls!
+        bridge_slots: List[str] = []
+        ws_slots: List[str] = []
+        out_ws = os.path.join(self.tmpdir, "ws_ok")
+
+        class _NoSolveBridge:
+            def ping(self) -> dict:
+                return {"pong": True}
+            def inspect_project(self) -> dict:
+                return {"systems": [{"name": "SYS"}]}
+            def ed_upsert_material(self, **kw) -> dict:
+                return {"material_name": kw["material_name"]}
+            def sync_and_open_mechanical(self, **kw) -> dict:
+                return {"ok": True}
+            def run_mech_slot(self, slot_name: str, **kw) -> dict:
+                bridge_slots.append(slot_name)
+                if slot_name == "solve":
+                    raise AssertionError("P0-1 VIOLATION: solve must NEVER call bridge.run_mech_slot!")
+                if slot_name == "import_trace":
+                    return {"slot_data": {"slot_ok": True, "material_audit_verdict": "VERIFIED", "thermal_condition": {"active_count": 1}}}
+                if slot_name == "results":
+                    pts = [[float(x), float(y), 0.0, 15.0 - 0.3 * (x * x + y * y)] for x in range(5) for y in range(5)]
+                    with open(os.path.join(out_ws, "surface_nodes.json"), "w", encoding="utf-8") as sf:
+                        json.dump({"nodes": pts}, sf)
+                    return {"slot_data": {"slot_ok": True, "uz_max_um": 15.0, "uz_min_um": 3.0, "uz_range_um": 12.0, "mesh_nodes": 500, "mesh_elements": 80, "thermal_condition_count": 1}}
+                return {"slot_data": {"slot_ok": True}}
+
+        def _fake_ws(slot_name: str, **kw) -> dict:
+            ws_slots.append(slot_name)
+            return {"channel": "ws", "slot_data": {"slot_ok": True, "preview_uz_range_um": 12.0}}
+
         plan_ws = WP.load_default_plan()
-        plan_ws.setdefault("solve", {})["channel"] = "ws"
-        rc_ws = WP.execute_warpage_plan(plan_ws, os.path.join(self.tmpdir, "ws_fail"), mock=False)
-        self.assertEqual(rc_ws, 2)
+        plan_ws.setdefault("solve", {})["channel"] = "bridge"  # even --channel bridge auto-routes solve to WS!
+        rc_ws = WP.execute_warpage_plan(plan_ws, out_ws, mock=False, client=_NoSolveBridge(), ws_inject_fn=_fake_ws)
+        self.assertEqual(rc_ws, 0)
+        self.assertEqual(ws_slots, ["solve"])
+        self.assertNotIn("solve", bridge_slots)
 
         # 2. --scdoc and --anf missing files fail closed (exit 2)
         rc_miss = WP.run_pipeline_cli(["--out-dir", os.path.join(self.tmpdir, "miss_sc"), "--scdoc", "no_such.scdoc", "--mock"])
@@ -441,7 +487,9 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         plan_f["solver"]["allow_safe_core_fallback"] = True
         plan_f["solver"]["hpc_precheck"] = False
         br_fresh = _GenericErrSolveBridge(out_fresh, stale=False)
-        rc_fresh = WP.execute_warpage_plan(plan_f, out_fresh, mock=False, client=br_fresh)
+        rc_fresh = WP.execute_warpage_plan(
+            plan_f, out_fresh, mock=False, client=br_fresh, ws_inject_fn=lambda **kw: br_fresh.run_mech_slot(**kw)
+        )
         self.assertEqual(rc_fresh, 0)
         self.assertEqual(br_fresh.solve_attempts, 2)
         with open(os.path.join(out_fresh, "autofix_note.json"), "r", encoding="utf-8") as nf:
@@ -455,7 +503,9 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
         out_stale = os.path.join(self.tmpdir, "pipe_hpc_stale")
         plan_s = json.loads(json.dumps(plan_f))
         br_stale = _GenericErrSolveBridge(out_stale, stale=True)
-        rc_stale = WP.execute_warpage_plan(plan_s, out_stale, mock=False, client=br_stale)
+        rc_stale = WP.execute_warpage_plan(
+            plan_s, out_stale, mock=False, client=br_stale, ws_inject_fn=lambda **kw: br_stale.run_mech_slot(**kw)
+        )
         self.assertEqual(rc_stale, 4)
         self.assertEqual(br_stale.solve_attempts, 1)
         with open(os.path.join(out_stale, "fail_diag.json"), "r", encoding="utf-8") as df:
@@ -598,12 +648,19 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
 
         p_res = WP.load_default_plan()
         p_res["solver"]["hpc_precheck"] = False
-        rc1 = WP.execute_warpage_plan(p_res, out_res, mock=False, client=_FailOnceBridge())
+        fb_once = _FailOnceBridge()
+        rc1 = WP.execute_warpage_plan(
+            p_res, out_res, mock=False, client=fb_once,
+            ws_inject_fn=lambda **kw: fb_once.run_mech_slot(slot_name=kw["slot_name"], result_file=kw.get("result_json_path", "")),
+        )
         self.assertEqual(rc1, 4)
         self.assertEqual(ran_slots, ["import_trace", "mesh", "settings", "solve"])
 
         ran_slots.clear()
-        rc2 = WP.execute_warpage_plan(p_res, out_res, mock=False, client=_FailOnceBridge(), resume=True)
+        rc2 = WP.execute_warpage_plan(
+            p_res, out_res, mock=False, client=fb_once, resume=True,
+            ws_inject_fn=lambda **kw: fb_once.run_mech_slot(slot_name=kw["slot_name"], result_file=kw.get("result_json_path", "")),
+        )
         self.assertEqual(rc2, 0)
         # import_trace, mesh, settings were skipped via checkpoint_manifest.json!
         self.assertEqual(ran_slots, ["solve", "results"])
@@ -661,7 +718,11 @@ class TestCasesBuildAndPipeline(unittest.TestCase):
 
         p8 = WP.load_default_plan()
         p8["solver"]["cores"] = 8
-        rc8 = WP.execute_warpage_plan(p8, out_pre, mock=False, client=_PreBridge())
+        pb8 = _PreBridge()
+        rc8 = WP.execute_warpage_plan(
+            p8, out_pre, mock=False, client=pb8,
+            ws_inject_fn=lambda **kw: {"channel": "ws", "slot_data": {"slot_ok": True}},
+        )
         self.assertEqual(rc8, 0)
         self.assertTrue(os.path.isfile(os.path.join(out_pre, "slot_receipts", "hpc_precheck.json")))
         with open(os.path.join(out_pre, "result.json"), "r", encoding="utf-8") as rf:

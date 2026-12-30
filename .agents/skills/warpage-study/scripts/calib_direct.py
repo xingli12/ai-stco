@@ -233,6 +233,7 @@ def merge_calib_state(
 def _write_iteration_plan_csv(csv_path: str, rows: List[Dict[str, Any]]) -> None:
     os.makedirs(os.path.dirname(csv_path), exist_ok=True)
     fieldnames = [
+        "phase",
         "temp_c",
         "round",
         "material",
@@ -462,30 +463,36 @@ def pause_checkpoint_gate(
 
 
 def validate_direct_cfg(direct_cfg: Dict[str, Any]) -> List[str]:
-    """Validate direct_cfg for clear field-named errors instead of bare KeyError/TypeError (F15)."""
+    """Validate direct_cfg for clear field-named errors instead of bare KeyError/TypeError (F15 / #27)."""
     errs: List[str] = []
     if not isinstance(direct_cfg, dict):
-        return ["direct_cfg must be a JSON object."]
+        return ["INVALID_CONFIG: direct_cfg must be a JSON object."]
     temps_raw = direct_cfg.get("temps_c")
+    valid_temps: List[float] = []
     if not isinstance(temps_raw, list) or len(temps_raw) == 0:
         errs.append("INVALID_CONFIG: temps_c must be a non-empty list of temperatures.")
+    else:
+        for idx, t in enumerate(temps_raw):
+            if isinstance(t, bool):
+                errs.append(f"INVALID_CONFIG: temps_c[{idx}] must be numeric, got {t!r}.")
+                continue
+            try:
+                valid_temps.append(float(t))
+            except (TypeError, ValueError):
+                errs.append(f"INVALID_CONFIG: temps_c[{idx}] must be numeric, got {t!r}.")
     tol_val = direct_cfg.get("tol_um", 1.0)
     try:
-        if float(tol_val) < 0.0:
+        if isinstance(tol_val, bool) or float(tol_val) < 0.0:
             errs.append(f"INVALID_CONFIG: tol_um must be >= 0, got {tol_val}.")
     except (TypeError, ValueError):
         errs.append(f"INVALID_CONFIG: tol_um must be numeric, got {tol_val!r}.")
-    if "system_map" in direct_cfg and not isinstance(direct_cfg.get("system_map"), dict):
+    if "system_map" in direct_cfg and direct_cfg.get("system_map") is not None and not isinstance(direct_cfg.get("system_map"), dict):
         errs.append("INVALID_CONFIG: system_map must be a dict mapping leg -> Workbench system name.")
     cal_legs = list(direct_cfg.get("cal_legs") or [])
     meas_raw = direct_cfg.get("measured_uz_range_um")
-    if isinstance(meas_raw, dict) and isinstance(temps_raw, list) and cal_legs:
-        for t in temps_raw:
-            try:
-                t_key = f"{float(t):g}"
-            except (TypeError, ValueError):
-                errs.append(f"INVALID_CONFIG: temps_c element must be numeric, got {t!r}.")
-                continue
+    if isinstance(meas_raw, dict) and valid_temps and cal_legs:
+        for t_num in valid_temps:
+            t_key = f"{t_num:g}"
             t_block = meas_raw.get(t_key)
             if not isinstance(t_block, dict):
                 errs.append(f"INVALID_CONFIG: missing measured_uz_range_um[{t_key}] mapping.")
@@ -546,17 +553,46 @@ def run_direct_study(
     baseline_cte_ppm: Dict[str, float] = {str(k): float(v) for k, v in (direct_cfg.get("baseline_cte_ppm") or {}).items()}
     measured_uz: Dict[str, Dict[str, float]] = direct_cfg.get("measured_uz_range_um") or {}
 
-    # 2. Full baseline verification (Tref, E(T), nu(T), Density, Secant CTE(T) -> Review P1 #12)
-    baseline_snaps = direct_cfg.get("baseline_snapshots") or {}
+    # 2. Full baseline verification (Tref, E(T), nu(T), Density, Secant CTE(T) -> Review P1 #12 + #23 auto-capture)
+    baseline_snaps: Dict[str, Dict[str, Any]] = dict(direct_cfg.get("baseline_snapshots") or {})
+    auto_captured_baseline = False
+    if not baseline_snaps:
+        tracked_set = sorted(set(tunables_by_temp.values()) | ({str(direct_cfg.get("default_material"))} if direct_cfg.get("default_material") else set()))
+        for tm in tracked_set:
+            try:
+                sn = ed_snapshot_fn(tm)
+                if isinstance(sn, dict) and (sn.get("secant_cte_table") or sn.get("elasticity_table") or sn.get("tref_c") is not None):
+                    baseline_snaps[tm] = sn
+                    auto_captured_baseline = True
+            except Exception:
+                pass
     baseline_mismatches: Dict[str, List[str]] = {}
     for mat_name, exp_snap in baseline_snaps.items():
         act_snap = ed_snapshot_fn(mat_name)
         mm = C.compare_material_snapshots(exp_snap, act_snap)
         if mm:
             baseline_mismatches[mat_name] = mm
-    _write_json(os.path.join(direct_dir, "baseline_check.json"), {"mismatches": baseline_mismatches, "ok": not baseline_mismatches})
+    _write_json(
+        os.path.join(direct_dir, "baseline_check.json"),
+        {
+            "mismatches": baseline_mismatches,
+            "checked_materials": sorted(baseline_snaps.keys()),
+            "auto_captured": auto_captured_baseline,
+            "ok": not baseline_mismatches,
+        },
+    )
     if baseline_mismatches:
         return {"overall": "BASELINE_MISMATCH", "baseline_mismatches": baseline_mismatches}
+
+    def _log_direct(tag: str, msg: str) -> None:
+        line = f"{_utc_now()} [{tag}] {msg}"
+        try:
+            with open(os.path.join(direct_dir, "run_log.txt"), "a", encoding="utf-8") as rlf:
+                rlf.write(line + "\n")
+                rlf.flush()
+        except OSError:
+            pass
+        print(f"[{tag}] {msg}", flush=True)
 
     resume_path = os.path.join(direct_dir, "resume_state.json")
     resume_state = _read_json(resume_path)
@@ -570,6 +606,8 @@ def run_direct_study(
     aborted_reason: Optional[str] = None
     doe_rows: List[Dict[str, Any]] = []
     doe_state = "NOT_RUN"
+    verify_ok: bool = True
+    verify_records: List[Dict[str, Any]] = []
 
     def _refund_budget_one() -> None:
         state_path = os.path.join(project_dir, "02_state", "state.json")
@@ -654,11 +692,13 @@ def run_direct_study(
                                     _write_json(os.path.join(direct_dir, "budget_exhausted.json"), b_state)
                                     raise StopIteration("BUDGET_EXHAUSTED")
                                 prep_needed = leg not in prepped_legs
+                                _log_direct("PROG", f"cal solve start leg={leg} T={temp:g}C r={rnd} cte={cte_ppm:.4f}ppm prep={prep_needed}")
                                 raw_res = solve_fn(leg, temp, mat_name, cte_ppm, rnd, prep_needed, out_dir)
                                 sim_res = _validate_solve_result(raw_res, leg, temp)
                                 if prep_needed:
                                     prepped_legs.add(leg)
                                 done_solves[rkey] = sim_res
+                                _log_direct("PROG", f"cal solve done leg={leg} T={temp:g}C r={rnd} uz={float(sim_res['uz_range_um']):.4f}um")
                                 # Check spoken warpage-tune interrupts immediately after each leg solve
                                 _consume_interrupts_for_round(direct_dir, cursor_holder, in_flight=True)
 
@@ -667,6 +707,7 @@ def run_direct_study(
                             res_um = C.compute_residual_um(sim_uz, meas_uz) if meas_uz is not None else None
                             round_residuals[leg] = res_um
                             plan_csv_rows.append({
+                                "phase": "cal",
                                 "temp_c": temp,
                                 "round": rnd,
                                 "material": mat_name,
@@ -804,11 +845,41 @@ def run_direct_study(
                     prepped_legs.add(leg)
                     done_solves[rkey] = sim_res
                 meas_uz = (measured_uz.get(t_key) or {}).get(leg)
-                res_um = C.compute_residual_um(float(sim_res["uz_range_um"]), meas_uz) if meas_uz is not None else None
+                sim_uz_v = float(sim_res["uz_range_um"])
+                res_um = C.compute_residual_um(sim_uz_v, meas_uz) if meas_uz is not None else None
                 passed = (res_um is not None) and (abs(res_um) <= tol_um)
                 if not passed:
                     verify_ok = False
-                verify_records.append({"leg": leg, "temp_c": temp, "residual_um": res_um, "passed": passed})
+                v_rec = {
+                    "leg": leg,
+                    "temp_c": temp,
+                    "sim_uz_range_um": sim_uz_v,
+                    "measured_uz_range_um": meas_uz,
+                    "residual_um": res_um,
+                    "passed": passed,
+                }
+                verify_records.append(v_rec)
+                plan_csv_rows.append({
+                    "phase": "verify",
+                    "temp_c": temp,
+                    "round": 0,
+                    "material": mat_name,
+                    "cal_leg": leg,
+                    "cte_ppm": cte_ppm,
+                    "status": "DONE",
+                    "verdict": "PASS" if passed else "FAIL",
+                    "sim_uz_range_um": sim_uz_v,
+                    "residual_um": res_um if res_um is not None else "",
+                    "resume_key": rkey,
+                    "started_at": _utc_now(),
+                    "finished_at": _utc_now(),
+                    "run_dir": os.path.join(solves_dir, rkey),
+                    "note": "verify",
+                })
+                _log_direct("PROG", f"verify leg={leg} T={temp:g}C sim={sim_uz_v:.4f} res={res_um} passed={passed}")
+
+        if verify_records:
+            _write_json(os.path.join(direct_dir, "verify_report.json"), {"verify_ok": verify_ok, "records": verify_records})
 
         # 5. STAGE C: Gated DOE execution (BEFORE restore!)
         cal_converged = cal_state["converged_all"] is True
@@ -857,6 +928,24 @@ def run_direct_study(
                             "forced": bool(doe_state != "FINAL"),
                             "visual_artifacts": sim_res.get("visual_artifacts"),
                         })
+                        plan_csv_rows.append({
+                            "phase": "doe",
+                            "temp_c": temp,
+                            "round": 0,
+                            "material": mat_name,
+                            "cal_leg": leg,
+                            "cte_ppm": cte_ppm,
+                            "status": "DONE",
+                            "verdict": cal_group,
+                            "sim_uz_range_um": float(sim_res["uz_range_um"]),
+                            "residual_um": "",
+                            "resume_key": rkey,
+                            "started_at": _utc_now(),
+                            "finished_at": _utc_now(),
+                            "run_dir": os.path.join(solves_dir, rkey),
+                            "note": doe_state,
+                        })
+                        _log_direct("PROG", f"doe leg={leg} T={temp:g}C uz={float(sim_res['uz_range_um']):.4f} group={cal_group}")
 
         overall = "PASS" if (cal_converged and verify_ok) else ("FORCED_COMPLETE" if doe_state.startswith("FORCED") else "NOT_CONVERGED")
 
@@ -901,7 +990,12 @@ def run_direct_study(
         mm = C.compare_material_snapshots(exp_snap, act_snap)
         if mm:
             restore_mismatches[mat_name] = mm
-    verify_ok_restore = len(restore_mismatches) == 0
+    checked_mats = sorted(baseline_snaps.keys())
+    verify_ok_restore = (len(restore_mismatches) == 0)
+    verify_status = (
+        "VERIFIED" if (checked_mats and verify_ok_restore)
+        else ("UNVERIFIED_NO_SNAPSHOT" if not checked_mats else "RESTORE_MISMATCH")
+    )
     clean_saved = bool(restore_ok and save_ok and verify_ok_restore)
 
     _write_json(
@@ -910,11 +1004,14 @@ def run_direct_study(
             "restore_ok": restore_ok,
             "save_ok": save_ok,
             "verify_ok": verify_ok_restore,
+            "verify_status": verify_status,
+            "checked_materials": checked_mats,
             "clean_saved": clean_saved,
             "mismatches": restore_mismatches,
             "status": "OK" if clean_saved else "RESTORE_MISMATCH",
         },
     )
+    _log_direct("RESTORE", f"status={'OK' if clean_saved else 'RESTORE_MISMATCH'} verify_status={verify_status} checked={checked_mats}")
 
     _write_json(
         resume_path,
@@ -932,7 +1029,10 @@ def run_direct_study(
         "residual_convention": "sim_um - measured_um",
         "clean_saved": clean_saved,
         "restore_status": "OK" if clean_saved else "RESTORE_MISMATCH",
+        "restore_verify_status": verify_status,
         "prepped_legs": sorted(list(prepped_legs)),
+        "verify": verify_records,
+        "verify_ok": verify_ok,
         "doe_state": doe_state,
         "doe_rows": doe_rows,
         "temps": temp_results,
@@ -1146,6 +1246,26 @@ def build_live_solve_fn(
     return _live_solve
 
 
+def summary_to_exit_code(summary: Dict[str, Any], strict: bool = False) -> int:
+    """Map summary.overall to deterministic CLI exit codes (#25 / #27)."""
+    ov = str((summary or {}).get("overall") or "")
+    if ov == "INVALID_CONFIG":
+        return 2
+    if not strict:
+        return 0
+    if ov in ("PASS", "FORCED_COMPLETE"):
+        return 0
+    if ov in ("NOT_CONVERGED", "BLOCKED", "BLOCKED_EVIDENCE_MISSING", "BUDGET_EXHAUSTED"):
+        return 3
+    if ov == "SOLVE_FAILED":
+        return 4
+    if ov == "BLOCKED_LICENSE":
+        return 5
+    if ov in ("RESTORE_MISMATCH", "BASELINE_MISMATCH"):
+        return 6
+    return 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
 
@@ -1158,11 +1278,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--config", required=True, help="Direct study config JSON.")
     parser.add_argument("--mock", action="store_true", help="Zero-license offline mock execution.")
     parser.add_argument("--force-doe", action="store_true", help="Explicitly force DOE even if calibration did not converge.")
+    parser.add_argument("--legs", default="", help="Optional comma-separated subset of legs to run.")
+    parser.add_argument("--temps", default="", help="Optional comma-separated subset of temperatures (C) to run.")
+    parser.add_argument("--strict-exit", action="store_true", help="Return non-zero exit codes for NOT_CONVERGED/BLOCKED/SOLVE_FAILED/etc.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18080)
     args = parser.parse_args(raw)
 
     direct_cfg = _read_json(args.config)
+    direct_dir_early = os.path.join(args.project, "03_runs", "direct")
+    os.makedirs(direct_dir_early, exist_ok=True)
+
+    # #27: Validate config BEFORE any dict()/next(iter()) preprocessing or bridge connection!
+    early_errs = validate_direct_cfg(direct_cfg)
+    if early_errs:
+        bad_summary = {"overall": "INVALID_CONFIG", "errors": early_errs}
+        _write_json(os.path.join(direct_dir_early, "summary.json"), bad_summary)
+        print(json.dumps(bad_summary, ensure_ascii=False, indent=2))
+        return summary_to_exit_code(bad_summary, strict=args.strict_exit)
+
+    if args.legs.strip():
+        allowed_legs = {x.strip() for x in args.legs.split(",") if x.strip()}
+        for lk in ("cal_legs", "verify_legs", "doe_legs"):
+            if isinstance(direct_cfg.get(lk), list):
+                direct_cfg[lk] = [lg for lg in direct_cfg[lk] if lg in allowed_legs]
+    if args.temps.strip():
+        allowed_t = {float(x.strip()) for x in args.temps.split(",") if x.strip()}
+        direct_cfg["temps_c"] = [float(t) for t in direct_cfg["temps_c"] if float(t) in allowed_t]
+
     if args.mock:
         cte_state: Dict[Tuple[str, float], float] = {}
 
@@ -1202,9 +1345,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             return client.ed_get_material_snapshot(material_name=mat, system_name=head_sys)
 
         def _live_refresh() -> None:
-            # WB-side Model.Refresh() ONLY across mapped systems:
-            # Prefer dedicated refresh_models action (decoupled from ALLOW_CUSTOM_EXEC=0),
-            # never opens Mechanical GUI per leg, and NEVER calls Model.RefreshMaterials().
             target_names = list(sys_map.values())
             if hasattr(client, "refresh_models") and target_names:
                 client.refresh_models(system_names=target_names)
@@ -1219,11 +1359,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 for sname in target_names:
                     client.sync_and_open_mechanical(system_name=sname)
 
-        direct_dir_live = os.path.join(args.project, "03_runs", "direct")
-        os.makedirs(direct_dir_live, exist_ok=True)
         if hasattr(client, "hud_status"):
             try:
-                client.hud_status(text="正在执行多温度直写标定与 DOE...", bg_rgb=[255, 244, 206], run_dir=direct_dir_live)
+                client.hud_status(text="正在执行多温度直写标定与 DOE...", bg_rgb=[255, 244, 206], run_dir=direct_dir_early)
             except Exception:
                 pass
 
@@ -1245,7 +1383,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0
+    return summary_to_exit_code(summary, strict=args.strict_exit)
 
 
 if __name__ == "__main__":

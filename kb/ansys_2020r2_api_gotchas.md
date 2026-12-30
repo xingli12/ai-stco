@@ -54,3 +54,18 @@
 - **WinForms 编码安全**：IronPython 2.7 下向 WinForms 控件写入非 BMP 字符（如 emoji 代理对）会抛异常；设文案前统一走 `_sanitize_bmp()` 剔除。
 - **HUD 滚动日志**：`CopilotHudForm` 在 200ms UI timer 内每 ~600ms 按字节游标增量尾读 `<run_dir>/run_log.txt`（最多 40 行，截断/换文件归零，新轮标记清空，内容变化才重绘），避免重算时冻结或滚动条跳回顶部。
 - **退出行为**：`tool_shutdown()` 仅停止 TCP listener / timer / HUD，不会让 `RunWB2.exe` 自行结束；因此 `graceful_close_wb()` 发送 shutdown 后轮询自有 PID 有限时长（默认 `3.0s`），仍存活再仅清理自有 PID 树（`close_report.json` 记录 `shutdown_sent` / `exited_gracefully` / `force_killed` / `terminated_own_pid`）。
+
+## 8. `SendCommand` 同步阻塞 WB UI 线程与 `Solve` 死锁（`已真机证实`）
+
+- **现象**：在 Ansys 2020 R2 真实大模型（1/4 对称、十万级节点）上：
+  - 经 Workbench UI 线程 `model_container.SendCommand(...)` 执行 `analysis.Solve(True)` 会**同步阻塞 WB 主 UI 线程**（导致 HUD 定时器停摆、日志无法刷新、`Continue` 按钮无响应），且大模型下可能写完 `.rst` 后永不返回（死锁）；
+  - 经 `SendCommand` 执行 `analysis.Solve(False)` 为 no-op，不启动求解器。
+- **结论与做法**：
+  - `solve` 槽默认通过 **WebSocket 注入通道（`ws_inject.py`，`--channel ws`）** 下发至 Mechanical ACT，保持 WB UI 线程空闲，HUD 持续刷新；
+  - `tool_run_mech_slot` 对含 `Solve(True)` 的 `solve` 槽默认 fail-closed（`SOLVE_VIA_SENDCOMMAND_FORBIDDEN`）。
+
+## 9. External Data 传至 `Model` 后 `Model.Geometry.Children` 混入裸 `DataModelObject`（`已真机证实`）
+
+- **现象**：主线真机 `.anf` 将 External Data 传输目标改为 `Model` 后，`Model.Geometry.Children` 中出现无 `.Children` 属性的 `DataModelObject`（占位/导入节点），导致裸遍历 `for body in part.Children:` 抛出 `AttributeError`。
+- **结论与做法**：`common.py::_iter_active_solid_bodies_with_diag()` 必须使用 `getattr(node, "Children", None)` 保护递归遍历，按 `hasattr(body, "GetGeoBody")` 与 `"Solid" in str(gb.BodyType)` 过滤，只对未 Suppressed 的 Solid 递增 0-based 序号。
+

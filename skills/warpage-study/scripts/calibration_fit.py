@@ -151,25 +151,38 @@ def diagnose_and_suggest_next_cte(
 
     slope = lin["slope_um_per_ppm"]
     feasible_interval: Optional[List[float]] = None
-    if abs(slope) > 1e-9:
-        c_lo = (float(measured_um) - tol_um - lin["intercept_um"]) / slope
-        c_hi = (float(measured_um) + tol_um - lin["intercept_um"]) / slope
-        feasible_interval = [round(min(c_lo, c_hi), 4), round(max(c_lo, c_hi), 4)]
-        if suggested is None:
-            suggested = (float(measured_um) - lin["intercept_um"]) / slope
-    else:
+    if abs(slope) < 1e-4 or abs(slope) > 500.0:
         return {
-            "status": "INFEASIBLE",
+            "status": "MODEL_REVIEW",
             "fit_model": "linear",
+            "slope_um_per_ppm": round(slope, 6),
             "last_residual_um": last_res,
             "suggested_cte_ppm": None,
             "feasible_interval_ppm": None,
-            "note": "Zero sensitivity (check if WB-side Model.Refresh() was called after ed_set_cte_point).",
+            "note": f"Degenerate/extreme sensitivity slope={slope:.6g} um/ppm (guard triggered; review model/refresh).",
         }
+
+    c_lo = (float(measured_um) - tol_um - lin["intercept_um"]) / slope
+    c_hi = (float(measured_um) + tol_um - lin["intercept_um"]) / slope
+    feasible_interval = [round(min(c_lo, c_hi), 4), round(max(c_lo, c_hi), 4)]
+    if suggested is None:
+        suggested = (float(measured_um) - lin["intercept_um"]) / slope
+
+    # Extrapolation stability guard (P2): |delta| <= 3 * explored_span (min span 2.0 ppm)
+    xs_all = [float(p[0]) for p in points]
+    explored_span = max(max(xs_all) - min(xs_all), 2.0)
+    max_step = 3.0 * explored_span
+    extrapolation_clamped = False
+    delta_from_last = suggested - last_cte
+    if abs(delta_from_last) > max_step:
+        suggested = last_cte + (max_step if delta_from_last > 0 else -max_step)
+        extrapolation_clamped = True
 
     lo_b, hi_b = float(cte_bounds_ppm[0]), float(cte_bounds_ppm[1])
     if suggested < lo_b or suggested > hi_b:
         status = "MODEL_REVIEW"
+    elif extrapolation_clamped:
+        status = "HOLD"
     elif feasible_interval is not None and (feasible_interval[1] - feasible_interval[0]) < 0.02 * max(abs(suggested), 1.0):
         status = "MARGINAL"
     else:
@@ -183,7 +196,8 @@ def diagnose_and_suggest_next_cte(
         "last_residual_um": last_res,
         "suggested_cte_ppm": round(suggested, 4),
         "feasible_interval_ppm": feasible_interval,
-        "note": f"Suggested next CTE via {fit_model} fit (human decides adoption).",
+        "extrapolation_clamped": extrapolation_clamped,
+        "note": f"Suggested next CTE via {fit_model} fit ({'clamped to 3x span' if extrapolation_clamped else 'human decides adoption'}).",
     }
 
 

@@ -391,14 +391,29 @@ class TestProjectWBenchmarkFixture(unittest.TestCase):
         plan_hpc["solver"]["allow_safe_core_fallback"] = True
         plan_hpc["metrology"]["clim_min_um"] = -25.0
         plan_hpc["metrology"]["clim_max_um"] = 25.0
+        ws_solve_calls: List[str] = []
+
+        def _fake_ws_solve(slot_name: str, **kw: Any) -> Dict[str, Any]:
+            ws_solve_calls.append(slot_name)
+            if solve_attempts[0] == 0:
+                solve_attempts[0] += 1
+                with open(solve_out_p, "w", encoding="utf-8") as sf:
+                    sf.write("ANSYS LICENSE MANAGER ERROR: Not enough Ansys Mechanical APDL - HPC licenses 10/8\nwhybad= -1070\n")
+                raise RuntimeError("An unknown error occurred during solution...")
+            return {"channel": "ws", "slot_data": {"slot_ok": True}}
+
         rc = WP.execute_warpage_plan(
             raw_plan=plan_hpc,
             out_dir=run_dir,
             mock=False,
             client=_FakeHPCResumeBridge(),
             resume=True,
+            ws_inject_fn=_fake_ws_solve,
         )
         self.assertEqual(rc, 0)
+        # P0-1: solve MUST run via WS injector, never bridge.run_mech_slot
+        self.assertEqual(ws_solve_calls, ["solve", "solve"])
+        self.assertNotIn("solve", called_slots)
         # Resume called open_project with checkpoint's wbpj_path & skipped import_trace/mesh (no re-mapping!)
         self.assertEqual(opened_wbpjs, [wbpj_file])
         self.assertNotIn("import_trace", called_slots)

@@ -18,7 +18,7 @@ import os
 import struct
 import sys
 import zlib
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 
 def export_warpage_vtu(mesh_3d: Dict[str, Any], out_vtu_path: str) -> str:
@@ -849,6 +849,20 @@ function rebuildBuffers() {
   gl.bindBuffer(gl.ARRAY_BUFFER, originAxesBuf);
   gl.bufferData(gl.ARRAY_BUFFER, axVerts, gl.STATIC_DRAW);
 
+  function isEmcBody(bName, bIdx) {
+    if (Array.isArray(MESH_DATA.emc_bodies)) {
+      if (MESH_DATA.emc_bodies.includes(bName) || MESH_DATA.emc_bodies.includes(bIdx)) return true;
+    }
+    if (MESH_DATA.body_roles && typeof MESH_DATA.body_roles === "object") {
+      const role = String(MESH_DATA.body_roles[bName] || MESH_DATA.body_roles[String(bIdx)] || "").toLowerCase();
+      if (role === "emc" || role === "encapsulant" || role === "mold" || role === "enclosure") return true;
+      if (role) return false;
+    }
+    const u = String(bName || "").toUpperCase();
+    if (/(SUBSTRATE|DIE|DAF|CORE|PREPREG|SOLDER|BALL)/.test(u)) return false;
+    return /(EMC|ENCAP|ENCLOSURE|MOLD)/.test(u);
+  }
+
   bodies.forEach((bName, idx) => {
     const tData = new Float32Array(perBodyTris[idx]);
     const wData = new Float32Array(perBodyWires[idx]);
@@ -863,7 +877,7 @@ function rebuildBuffers() {
 
     drawGroups.push({
       bodyIdx: idx,
-      isEmc: bName.toUpperCase().includes("EMC"),
+      isEmc: isEmcBody(bName, idx),
       triBuf: tb,
       triCount: tData.length / 10,
       wireBuf: wb,
@@ -1372,6 +1386,19 @@ def downsample_mesh_3d_for_html(
     }
 
 
+def is_emc_body_name(body_name: str, emc_bodies: Sequence[Any] = (), body_roles: Optional[Dict[str, str]] = None) -> bool:
+    """Classify encapsulant/mold bodies: explicit metadata first, then name regex (EMC/ENCAP/ENCLOSURE/MOLD)."""
+    if emc_bodies and body_name in emc_bodies:
+        return True
+    if isinstance(body_roles, dict) and body_name in body_roles:
+        return str(body_roles[body_name]).strip().lower() in ("emc", "encapsulant", "mold", "enclosure")
+    u = str(body_name or "").upper()
+    for excl in ("SUBSTRATE", "DIE", "DAF", "CORE", "PREPREG", "SOLDER", "BALL"):
+        if excl in u:
+            return False
+    return any(tok in u for tok in ("EMC", "ENCAP", "ENCLOSURE", "MOLD"))
+
+
 def export_warpage_html(
     mesh_3d: Dict[str, Any],
     meta: Dict[str, Any],
@@ -1381,6 +1408,12 @@ def export_warpage_html(
     """Generate a single-file offline WebGL 3D interactive contour viewer (.html) with large-mesh protection."""
     title = str(meta.get("case_id") or "Warpage_3D")
     slim_mesh, ds_info = downsample_mesh_3d_for_html(mesh_3d, max_faces=max_faces)
+    # Populate explicit emc_bodies metadata if not already provided
+    if "emc_bodies" not in slim_mesh:
+        bodies_list = list(slim_mesh.get("bodies") or [])
+        roles_map = slim_mesh.get("body_roles") if isinstance(slim_mesh.get("body_roles"), dict) else None
+        slim_mesh = dict(slim_mesh)
+        slim_mesh["emc_bodies"] = [b for b in bodies_list if is_emc_body_name(str(b), body_roles=roles_map)]
     meta_out = dict(meta)
     meta_out["viewer_mesh_stats"] = ds_info
     if ds_info["downsampled"]:
@@ -1414,15 +1447,24 @@ def _self_test() -> int:
         mesh = {
             "quarter_symmetry": True,
             "measure_surface": "bottom",
-            "bodies": ["Substrate", "EMC"],
+            "bodies": ["Substrate", "Die1", "Enclosure11"],
             "nodes": [
                 [0.0, 0.0, 0.0, 0.0, 0.0, -20.0],
                 [5.0, 0.0, 0.0, -1.0, 0.0, -5.0],
                 [5.0, 5.0, 0.0, -1.0, -1.0, 0.0],
                 [0.0, 5.0, 0.0, 0.0, -1.0, -5.0],
             ],
-            "faces": [{"body_idx": 0, "nodes": [0, 3, 2, 1], "on_measure": 1}],
+            "faces": [
+                {"body_idx": 0, "nodes": [0, 3, 2, 1], "on_measure": 1},
+                {"body_idx": 2, "nodes": [0, 1, 2, 3], "on_measure": 0},
+            ],
         }
+        assert is_emc_body_name("Enclosure11") is True
+        assert is_emc_body_name("Mold_Cap") is True
+        assert is_emc_body_name("Encap_Top") is True
+        assert is_emc_body_name("EMC_A01") is True
+        assert is_emc_body_name("Substrate") is False
+        assert is_emc_body_name("Die1") is False
         hp = export_warpage_html(mesh, {"case_id": "st", "uz_min_um": -20.0, "uz_max_um": 0.0, "uz_range_um": 20.0}, os.path.join(td, "w.html"))
         vp = export_warpage_vtu(mesh, os.path.join(td, "w.vtu"))
         pp = write_mock_contour_png(os.path.join(td, "w.png"))
@@ -1430,6 +1472,8 @@ def _self_test() -> int:
         with open(hp, "r", encoding="utf-8") as hf:
             html_out = hf.read()
         assert "META." not in html_out, "Undefined JS variable META. found in viewer_3d HTML (must use META_DATA.)"
+        assert '"emc_bodies":["Enclosure11"]' in html_out, "Enclosure11 must be classified as emc_bodies for X-Ray"
+        assert "isEmcBody(" in html_out
     finally:
         shutil.rmtree(td, ignore_errors=True)
     print("[PASS] viewer_3d self-test")

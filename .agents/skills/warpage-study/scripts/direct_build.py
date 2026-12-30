@@ -205,18 +205,60 @@ def build_multi_direct_project(
     out_wbpj: str,
     bridge: Any,
     materials: Optional[Sequence[Dict[str, Any]]] = None,
-    transfer_component: str = "Setup",
+    materials_xml: Optional[str] = None,
+    transfer_component: str = "Model",
+    refresh_after_materials: bool = True,
+    pause_wait_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
-    Build a multi-system shared Engineering Data project via Workbench Bridge:
+    Build a multi-system shared Engineering Data project via Workbench Bridge (#21 + P0-2):
     1. Create unique External Data systems first (deduplicated by anf_path)
-    2. Create one Static Structural system per leg and link its External Data
+    2. Create one Static Structural system per leg, import optional scdoc_path, and link External Data
     3. Link all leg systems' Engineering Data in a strict 1-to-1 chain
-    4. Upsert materials once at chain head
-    5. Save .wbpj and run XML chain topology assertion -> write build_report.json
+    4. Import materials_xml (via ed_import_xml) and/or upsert materials ONCE at chain head
+    5. Refresh models (WB-side refresh_models), save .wbpj, and run XML chain topology assertion
+    Writes run_log.txt (BUILD_ED/BUILD_SS/IMPORT_GEOM/SHARE_ED/IMPORT_MATS/REFRESH/SAVING/OK),
+    registers HUD run_dir, and honors pause_request checkpoints.
     """
     if not legs:
         raise ValueError("build_multi_direct_project requires at least 1 leg.")
+
+    out_abs = os.path.abspath(out_wbpj)
+    out_dir = os.path.dirname(out_abs)
+    os.makedirs(out_dir, exist_ok=True)
+    run_log_path = os.path.join(out_dir, "run_log.txt")
+
+    def _log(tag: str, msg: str) -> None:
+        line = f"{dt.datetime.now(dt.timezone.utc).isoformat()} [{tag}] {msg}"
+        try:
+            with open(run_log_path, "a", encoding="utf-8") as lf:
+                lf.write(line + "\n")
+                lf.flush()
+        except OSError:
+            pass
+        print(f"[{tag}] {msg}", flush=True)
+
+    def _hud(text: str) -> None:
+        if hasattr(bridge, "hud_status"):
+            try:
+                bridge.hud_status(text=text, bg_rgb=[255, 244, 206], run_dir=out_dir)
+            except Exception:
+                pass
+
+    def _check_pause(label: str) -> None:
+        pr = os.path.join(out_dir, "pause_request")
+        if os.path.isfile(pr):
+            _log("PAUSE", f"build pause_request at {label}")
+            if pause_wait_fn is not None:
+                pause_wait_fn()
+            else:
+                import time as _t
+                while os.path.isfile(pr):
+                    _t.sleep(0.5)
+            _log("IRQ", f"build resumed after {label}")
+
+    _hud(f"开始构建多系统工程 ({len(legs)} legs)...")
+    _log("STAGE", f"BUILD_START legs={len(legs)} out_wbpj={out_abs}")
 
     # Step 1: Deduplicated External Data systems
     anf_to_ed_sys: Dict[str, str] = {}
@@ -227,69 +269,105 @@ def build_multi_direct_project(
             continue
         anf_key = os.path.normcase(os.path.abspath(anf_raw))
         if anf_key not in anf_to_ed_sys:
+            _log("PROG", f"BUILD_ED {os.path.basename(anf_raw)}")
             disp = f"ED_{os.path.splitext(os.path.basename(anf_raw))[0]}"
             ed_res = bridge.create_external_data(disp, anf_raw)
             ed_sys_name = str(ed_res["system_name"])
             anf_to_ed_sys[anf_key] = ed_sys_name
             ed_records.append({"system_name": ed_sys_name, "anf_path": anf_raw, "display_text": disp})
+    _check_pause("build-ed")
 
-    # Step 2: Static Structural systems per leg + External Data transfer links
+    # Step 2: Static Structural systems per leg + optional scdoc geometry import + External Data transfer
     system_map: Dict[str, str] = {}
     ordered_ss: List[str] = []
     ed_links: List[Dict[str, str]] = []
+    geometry_imports: List[Dict[str, Any]] = []
     for lg in legs:
         leg_name = str(lg["leg"])
+        _log("PROG", f"BUILD_SS leg={leg_name}")
+        _hud(f"构建系统: {leg_name}")
         ss_res = bridge.create_static_structural(display_name=leg_name)
         ss_name = str(ss_res["system_name"])
         system_map[leg_name] = ss_name
         ordered_ss.append(ss_name)
+
+        scdoc_raw = str(lg.get("scdoc_path") or lg.get("geometry_file") or "").strip()
+        if scdoc_raw:
+            _log("PROG", f"IMPORT_GEOM leg={leg_name} file={os.path.basename(scdoc_raw)}")
+            g_res = bridge.import_geometry_file(os.path.abspath(scdoc_raw), system_name=ss_name)
+            geometry_imports.append({
+                "leg": leg_name,
+                "system_name": ss_name,
+                "geometry_path": os.path.abspath(scdoc_raw),
+                "imported": bool((g_res or {}).get("imported", True)),
+            })
 
         anf_raw = str(lg.get("anf_path") or "").strip()
         if anf_raw:
             anf_key = os.path.normcase(os.path.abspath(anf_raw))
             ed_src = anf_to_ed_sys[anf_key]
             bridge.transfer_external_data_to_setup(ed_src, ss_name, target_component=transfer_component)
-            ed_links.append({"from": ed_src, "to": ss_name, "leg": leg_name})
+            ed_links.append({"from": ed_src, "to": ss_name, "leg": leg_name, "target_component": transfer_component})
+        _check_pause(f"build-leg:{leg_name}")
 
     # Step 3: Strict 1-to-1 chain Engineering Data sharing
     chain_links: List[Dict[str, str]] = []
     if len(ordered_ss) >= 2:
+        _log("PROG", f"SHARE_ED chain={ordered_ss}")
         ch_res = bridge.share_ed_chain(ordered_ss)
         chain_links = list(ch_res.get("links") or [])
 
-    # Step 4: Import materials ONCE at chain head
+    # Step 4: Import materials_xml and/or upsert materials ONCE at chain head
     chain_head = ordered_ss[0]
+    materials_xml_imported: Optional[Dict[str, Any]] = None
+    if materials_xml and str(materials_xml).strip():
+        xml_abs = os.path.abspath(str(materials_xml).strip())
+        _log("PROG", f"IMPORT_MATS xml={os.path.basename(xml_abs)} head={chain_head}")
+        xml_res = bridge.ed_import_xml(xml_path=xml_abs, system_name=chain_head)
+        materials_xml_imported = {"xml_path": xml_abs, "system_name": chain_head, "result": xml_res}
+
     upserted_materials: List[str] = []
     for mat_kwargs in (materials or []):
         bridge.ed_upsert_material(system_name=chain_head, **mat_kwargs)
         upserted_materials.append(str(mat_kwargs.get("material_name", "")))
 
-    # Step 5: Save & verify exact .wbpj XML chain topology
-    out_abs = os.path.abspath(out_wbpj)
+    # Step 5: Optional WB-side Model.Refresh() across built systems before saving
+    refreshed_models: Optional[Dict[str, Any]] = None
+    if refresh_after_materials and hasattr(bridge, "refresh_models"):
+        _log("PROG", f"REFRESH systems={ordered_ss}")
+        refreshed_models = bridge.refresh_models(system_names=ordered_ss)
+
+    # Step 6: Save & verify exact .wbpj XML chain topology
+    _log("PROG", f"SAVING wbpj={out_abs}")
     save_res = bridge.save_project(wbpj_path=out_abs, overwrite=True)
     saved_ok = bool(save_res.get("saved")) if isinstance(save_res, dict) else bool(save_res)
 
     topo_ok, topo_errors = assert_chain_topology_file(out_abs, ordered_ss)
     status = "PASS" if (saved_ok and topo_ok) else ("FAIL_CHAIN_TOPOLOGY" if not topo_ok else "SAVE_FAILED")
+    _log("STAGE", f"OK status={status} topology_ok={topo_ok} saved={saved_ok}")
+    _hud(f"工程构建完成: {status}")
 
     report = {
         "status": status,
         "built_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "wbpj_path": out_abs,
+        "run_log_path": run_log_path,
         "saved": saved_ok,
         "topology_ok": topo_ok,
         "topology_errors": topo_errors,
         "system_count": len(ed_records) + len(ordered_ss),
         "external_data_systems": ed_records,
+        "geometry_imports": geometry_imports,
         "system_map": system_map,
         "ordered_ss_systems": ordered_ss,
         "ed_transfer_links": ed_links,
         "chain_ed_links": chain_links,
         "chain_head": chain_head,
+        "materials_xml_imported": materials_xml_imported,
         "upserted_materials": upserted_materials,
+        "refreshed_models": refreshed_models,
     }
-    report_path = os.path.join(os.path.dirname(out_abs), "build_report.json")
-    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+    report_path = os.path.join(out_dir, "build_report.json")
     with open(report_path, "w", encoding="utf-8") as rf:
         json.dump(report, rf, ensure_ascii=False, indent=2)
     return report
