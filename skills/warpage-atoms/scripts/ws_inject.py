@@ -215,6 +215,82 @@ def inject_mech_slot_ws(
     raise TimeoutError(f"WS slot '{slot_name}' timed out after {timeout_sec}s waiting for {result_json_path}")
 
 
+def inject_mech_slot_direct_tcp(
+    slot_name: str,
+    script_code: str,
+    result_json_path: str,
+    mech_port: int,
+    host: str = "127.0.0.1",
+    timeout_sec: float = 1200.0,
+    poll_interval_sec: float = 0.5,
+) -> Dict[str, Any]:
+    """
+    Send a Mechanical slot script directly to our in-process Mechanical TCP listener
+    (started via bridge.ensure_mech_listener), keeping the Workbench UI thread 100% free!
+    Uses async_ack=True so neither Workbench nor socket waits block HUD/watchdog polling.
+    """
+    out_dir = os.path.dirname(os.path.abspath(result_json_path))
+    os.makedirs(out_dir, exist_ok=True)
+    sentinel_path = os.path.join(out_dir, f"slot_{slot_name}_mech_tcp.txt")
+    script_file = os.path.join(out_dir, f"slot_{slot_name}_mech_tcp.py")
+
+    if os.path.isfile(result_json_path):
+        try:
+            os.remove(result_json_path)
+        except OSError:
+            pass
+    with open(script_file, "w", encoding="utf-8") as sf:
+        sf.write(script_code)
+
+    start_ts = time.time()
+    payload = {
+        "action": "run_script",
+        "script_file": os.path.abspath(script_file),
+        "result_file": os.path.abspath(result_json_path),
+        "sentinel_file": os.path.abspath(sentinel_path),
+        "async_ack": True,
+    }
+    raw_req = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    with socket.create_connection((host, int(mech_port)), timeout=15.0) as sock:
+        sock.settimeout(15.0)
+        sock.sendall(raw_req)
+        buf = bytearray()
+        while True:
+            ch = sock.recv(4096)
+            if not ch:
+                break
+            buf.extend(ch)
+            if b"\n" in ch:
+                break
+    ack_txt = buf.decode("utf-8-sig", errors="replace").strip()
+    ack_obj = json.loads(ack_txt) if ack_txt else {}
+    if not ack_obj.get("ok"):
+        raise RuntimeError(f"MECH_DIRECT_TCP_REJECTED (port={mech_port}): {ack_obj}")
+
+    deadline = start_ts + max(1.0, float(timeout_sec))
+    while time.time() < deadline:
+        if os.path.isfile(result_json_path) and os.path.getmtime(result_json_path) >= (start_ts - 1.0):
+            try:
+                with open(result_json_path, "r", encoding="utf-8-sig") as rf:
+                    data = json.load(rf)
+                if isinstance(data, dict) and data.get("slot_ok") is False:
+                    raise RuntimeError(
+                        f"Mechanical direct slot '{slot_name}' failed: {data.get('error', 'unknown')}"
+                    )
+                return {
+                    "channel": "mech_direct_tcp",
+                    "mech_port": int(mech_port),
+                    "slot_data": data,
+                }
+            except json.JSONDecodeError:
+                pass
+        time.sleep(max(0.05, float(poll_interval_sec)))
+
+    raise TimeoutError(
+        f"Mechanical direct slot '{slot_name}' timed out after {timeout_sec}s waiting for {result_json_path}"
+    )
+
+
 def _self_test() -> int:
     import shutil
 

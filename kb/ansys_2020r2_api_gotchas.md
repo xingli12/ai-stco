@@ -61,8 +61,10 @@
   - 经 Workbench UI 线程 `model_container.SendCommand(...)` 执行 `analysis.Solve(True)` 会**同步阻塞 WB 主 UI 线程**（导致 HUD 定时器停摆、日志无法刷新、`Continue` 按钮无响应），且大模型下可能写完 `.rst` 后永不返回（死锁）；
   - 经 `SendCommand` 执行 `analysis.Solve(False)` 为 no-op，不启动求解器。
 - **结论与做法**：
-  - `solve` 槽默认通过 **WebSocket 注入通道（`ws_inject.py`，`--channel ws`）** 下发至 Mechanical ACT，保持 WB UI 线程空闲，HUD 持续刷新；
-  - `tool_run_mech_slot` 对含 `Solve(True)` 的 `solve` 槽默认 fail-closed（`SOLVE_VIA_SENDCOMMAND_FORBIDDEN`）。
+  - `solve` 槽默认脱离 WB UI 线程下发，**绝不经 WB `SendCommand`**（`tool_run_mech_slot` 对含 `Solve(True)` 的 `solve` 槽 fail-closed 返回 `SOLVE_VIA_SENDCOMMAND_FORBIDDEN`）：
+    1. 若环境配置了 `ANSYS_MECH_WS_PORT` / `plan.solve.ws_port`，走外部 `ws_inject.py::inject_mech_slot_ws()`；
+    2. **本机标准 Ansys 2020 R2 默认无原生 ACT WS 端口**：`warpage_pipeline.py` 自动调用 `bridge.ensure_mech_listener()`，在 Mechanical 进程内以 IronPython 2.7 + .NET `TcpListener` + `WinForms.Timer(150ms)` 启动幂等直连监听（`:19080+`），再通过 `ws_inject.py::inject_mech_slot_direct_tcp(async_ack=True)` 直接下发求解；
+  - **真机实测证据**：本机 Ansys 2020 R2 全 6 槽 `rc=0`（`116.98s`），`ensure_mech_listener` `0.3s` 启动，`solve` 执行期间 WB 桥 `ping()` 连续 19 次响应 **`0.7–24.9 ms`**（WB UI 线程 100% 空闲、HUD 与心跳持续刷新），数值精确回归 `uz_range_um=60.6047` / `signed_bow_um=-52.5074` / `fit_r2=0.999339`。
 
 ## 9. External Data 传至 `Model` 后 `Model.Geometry.Children` 混入裸 `DataModelObject`（`已真机证实`）
 

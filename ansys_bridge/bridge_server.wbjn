@@ -1667,6 +1667,166 @@ def tool_shutdown(params):
     return {"shutdown_initiated": True, "saved_before_close": save_first}
 
 
+def tool_ensure_mech_listener(params):
+    """
+    Start (idempotently) a lightweight non-blocking TCP JSON listener inside Mechanical 2020 R2
+    so `solve` slots can bypass Workbench UI-thread SendCommand completely (keeping WB HUD live!).
+    Returns {"system_name", "mech_port", "started", "already_running"}.
+    """
+    system = _get_target_system(params.get("system_name"))
+    req_port = int(params.get("mech_port", 19080))
+    model_container = system.GetContainer(ComponentName="Model")
+    if bool(params.get("open_interactive", True)):
+        model_container.Edit(Interactive=True)
+
+    result_file = Path.Combine(IPC_TEMP_DIR, "mech_listener_init_{0}.json".format(str(system.Name).replace(" ", "_")))
+    if File.Exists(result_file):
+        File.Delete(result_file)
+
+    esc_res = _escape_py_path(result_file)
+    boot_script = """# -*- coding: utf-8 -*-
+import os, traceback, clr
+clr.AddReference("System")
+clr.AddReference("System.Windows.Forms")
+clr.AddReference("System.Web.Extensions")
+from System.IO import File, StreamReader, StreamWriter
+from System.Net import IPAddress
+from System.Net.Sockets import TcpListener
+from System.Text import UTF8Encoding
+from System.Threading import Thread, ThreadStart, ManualResetEvent
+from System.Collections.Concurrent import ConcurrentQueue
+from System.Web.Script.Serialization import JavaScriptSerializer
+import System.Windows.Forms as WinForms
+
+_UTF8 = UTF8Encoding(False)
+_JS = JavaScriptSerializer()
+_JS.MaxJsonLength = 67108864
+
+def _write_res(p, obj):
+    File.WriteAllText(p, _JS.Serialize(obj), _UTF8)
+
+try:
+    _st = globals().get("_AI_MECH_LISTENER_STATE")
+    if _st is not None and _st.get("running"):
+        _write_res("{RES}", {"started": True, "already_running": True, "mech_port": int(_st["port"])})
+    else:
+        _q = ConcurrentQueue[object]()
+        _tcp = None
+        _chosen = None
+        for _p in range({PORT}, {PORT} + 50):
+            try:
+                _cand = TcpListener(IPAddress.Parse("127.0.0.1"), _p)
+                _cand.Start()
+                _tcp = _cand
+                _chosen = _p
+                break
+            except Exception:
+                pass
+        if _tcp is None:
+            raise RuntimeError("No free Mechanical listener port starting at {PORT}")
+
+        _state = {"running": True, "port": _chosen, "tcp": _tcp, "queue": _q, "timer": None}
+        globals()["_AI_MECH_LISTENER_STATE"] = _state
+
+        def _conv(o):
+            if o is None or isinstance(o, (bool, int, float, str)):
+                return o
+            try:
+                if isinstance(o, unicode):
+                    return o
+            except NameError:
+                pass
+            if hasattr(o, "Keys") and hasattr(o, "__getitem__"):
+                return dict((str(k), _conv(o[k])) for k in o.Keys)
+            if hasattr(o, "__iter__"):
+                return [_conv(x) for x in o]
+            return o
+
+        def _on_tick(sender, args):
+            _ok, _item = _q.TryDequeue()
+            if not _ok or _item is None:
+                return
+            _pl, _ev, _box = _item
+            try:
+                _act = str(_pl.get("action", ""))
+                if _act == "run_script":
+                    _sf = str(_pl.get("script_file", ""))
+                    _rf = str(_pl.get("result_file", ""))
+                    _sent = str(_pl.get("sentinel_file", ""))
+                    if _sent:
+                        try:
+                            File.WriteAllText(_sent, "DELIVERED\\n", _UTF8)
+                        except Exception:
+                            pass
+                    exec(compile(open(_sf, "rb").read(), _sf, "exec"), globals())
+                    _box["resp"] = {"ok": True, "action": _act, "result_file": _rf}
+                else:
+                    _box["resp"] = {"ok": False, "error": "Unknown mech action: " + _act}
+            except Exception as _ex:
+                _box["resp"] = {"ok": False, "error": str(_ex), "traceback": traceback.format_exc()}
+            finally:
+                _ev.Set()
+
+        def _bg():
+            while _state.get("running"):
+                _cl = None
+                try:
+                    _cl = _tcp.AcceptTcpClient()
+                    _sr = StreamReader(_cl.GetStream(), _UTF8)
+                    _sw = StreamWriter(_cl.GetStream(), _UTF8)
+                    _sw.AutoFlush = True
+                    _ln = _sr.ReadLine()
+                    if _ln:
+                        _pl = _conv(_JS.DeserializeObject(_ln))
+                        if str(_pl.get("action", "")) == "ping":
+                            _sw.WriteLine(_JS.Serialize({"ok": True, "pong": True, "mech_port": int(_state["port"])}))
+                        else:
+                            _ev = ManualResetEvent(False)
+                            _box = {"resp": None}
+                            _q.Enqueue((_pl, _ev, _box))
+                            # Respond immediately once accepted OR wait if caller requests sync
+                            if bool(_pl.get("async_ack", True)):
+                                _sw.WriteLine(_JS.Serialize({"ok": True, "accepted": True, "mech_port": int(_state["port"])}))
+                            else:
+                                _tmo = int(_pl.get("timeout_ms", 1200000))
+                                _done = _ev.WaitOne(_tmo)
+                                _sw.WriteLine(_JS.Serialize(_box["resp"] if _done else {"ok": False, "error": "MECH_EXEC_TIMEOUT"}))
+                except Exception:
+                    pass
+                finally:
+                    if _cl is not None:
+                        try:
+                            _cl.Close()
+                        except Exception:
+                            pass
+
+        _tm = WinForms.Timer()
+        _tm.Interval = 150
+        _tm.Tick += _on_tick
+        _tm.Start()
+        _state["timer"] = _tm
+
+        _th = Thread(ThreadStart(_bg))
+        _th.IsBackground = True
+        _th.Name = "AnsysMechDirectListener"
+        _th.Start()
+
+        _write_res("{RES}", {"started": True, "already_running": False, "mech_port": int(_chosen)})
+except Exception as _boot_ex:
+    _write_res("{RES}", {"started": False, "error": str(_boot_ex), "traceback": traceback.format_exc()})
+""".replace("{RES}", esc_res).replace("{PORT}", str(req_port))
+
+    model_container.SendCommand(Language="Python", Command=boot_script)
+    raw = _read_utf8_file(result_file)
+    if not raw:
+        raise RuntimeError("Mechanical listener bootstrap did not write result JSON: " + result_file)
+    parsed = json_loads(raw)
+    if not parsed.get("started"):
+        raise RuntimeError("Failed to start Mechanical direct listener: " + str(parsed.get("error")))
+    parsed["system_name"] = unicode(system.Name)
+    return parsed
+
+
 ACTION_HANDLERS = {
     "ping": tool_ping,
     "get_status": tool_get_status,
@@ -1699,6 +1859,7 @@ ACTION_HANDLERS = {
     "build_parametric_sip_1q": tool_build_parametric_sip_1q,
     "build_demo_beam_in_spaceclaim": tool_build_demo_beam_in_spaceclaim,
     "sync_and_open_mechanical": tool_sync_and_open_mechanical,
+    "ensure_mech_listener": tool_ensure_mech_listener,
     "run_mech_slot": tool_run_mech_slot,
     "inspect_mechanical": tool_inspect_mechanical,
     "setup_and_solve_beam": tool_setup_and_solve_beam,

@@ -1079,7 +1079,7 @@ def execute_warpage_plan(
 
             def _exec_slot_script(code_to_run: str) -> Dict[str, Any]:
                 if s_name == "solve":
-                    # P0-1: solve slot MUST run via WS injection (never WB UI-thread SendCommand)
+                    # P0-1: solve slot MUST run off the WB UI thread (never via bridge SendCommand).
                     if ws_inject_fn is not None:
                         return ws_inject_fn(
                             slot_name="solve",
@@ -1089,12 +1089,36 @@ def execute_warpage_plan(
                             timeout_sec=solve_timeout_sec,
                         )
                     import ws_inject as WSI
+                    explicit_ws = (plan.get("solve") or {}).get("ws_port")
+                    env_ws = os.environ.get("ANSYS_MECH_WS_PORT", "").strip()
+                    if explicit_ws or env_ws.isdigit():
+                        return WSI.inject_mech_slot_ws(
+                            slot_name="solve",
+                            script_code=code_to_run,
+                            result_json_path=slot_out_path,
+                            host=host,
+                            ws_port=explicit_ws,
+                            timeout_sec=solve_timeout_sec,
+                        )
+                    if hasattr(bridge, "ensure_mech_listener"):
+                        _log_run("BRIDGE", f"ensure_mech_listener (system={sys_name})")
+                        ln_info = bridge.ensure_mech_listener(system_name=sys_name)
+                        m_port = int(ln_info["mech_port"])
+                        _log_run("SOLVE", f"dispatching solve off WB UI thread -> mech_direct_tcp:{m_port}")
+                        return WSI.inject_mech_slot_direct_tcp(
+                            slot_name="solve",
+                            script_code=code_to_run,
+                            result_json_path=slot_out_path,
+                            mech_port=m_port,
+                            host=host,
+                            timeout_sec=solve_timeout_sec,
+                        )
                     return WSI.inject_mech_slot_ws(
                         slot_name="solve",
                         script_code=code_to_run,
                         result_json_path=slot_out_path,
                         host=host,
-                        ws_port=(plan.get("solve") or {}).get("ws_port"),
+                        ws_port=None,
                         timeout_sec=solve_timeout_sec,
                     )
                 return bridge.run_mech_slot(

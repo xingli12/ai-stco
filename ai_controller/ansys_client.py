@@ -328,6 +328,18 @@ class Ansys2020BridgeClient:
             params["system_name"] = system_name
         return self.call_action("sync_and_open_mechanical", params)
 
+    def ensure_mech_listener(
+        self,
+        system_name: Optional[str] = None,
+        mech_port: int = 19080,
+        open_interactive: bool = True,
+    ) -> Dict[str, Any]:
+        """Idempotently start a non-blocking direct TCP listener inside Mechanical 2020 R2."""
+        params: Dict[str, Any] = {"mech_port": int(mech_port), "open_interactive": bool(open_interactive)}
+        if system_name:
+            params["system_name"] = system_name
+        return self.call_action("ensure_mech_listener", params)
+
     def run_mech_slot(
         self,
         slot_name: str,
