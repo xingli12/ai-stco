@@ -351,7 +351,7 @@ class TestProjectWBehaviorRound2(unittest.TestCase):
             direct_cfg=cfg,
             solve_fn=_solve,
             ed_set_cte_fn=lambda *_: {"updated": True},
-            ed_snapshot_fn=lambda *_: {},
+            ed_snapshot_fn=lambda *_: {"tref_c": 175.0, "secant_cte_table": [{"temp_c": 30.0, "cte_per_c": 15.0e-6}]},
             save_project_fn=lambda: {"saved": True},
         )
         self.assertIn("BUDGET_EXHAUSTED", summary["overall"])
@@ -506,7 +506,7 @@ class TestProjectWBehaviorRound2(unittest.TestCase):
             direct_cfg=cfg,
             solve_fn=_solve,
             ed_set_cte_fn=lambda *_: {"updated": True},
-            ed_snapshot_fn=lambda *_: {},
+            ed_snapshot_fn=lambda *_: {"tref_c": 175.0, "secant_cte_table": [{"temp_c": 30.0, "cte_per_c": 15.0e-6}]},
             save_project_fn=lambda: {"saved": True},
         )
         self.assertEqual(calls[0], 1)
@@ -535,7 +535,7 @@ class TestProjectWBehaviorRound2(unittest.TestCase):
             direct_cfg=cfg,
             solve_fn=_solve,
             ed_set_cte_fn=lambda *_: {"updated": True},
-            ed_snapshot_fn=lambda *_: {},
+            ed_snapshot_fn=lambda *_: {"tref_c": 175.0, "secant_cte_table": [{"temp_c": 30.0, "cte_per_c": 15.0e-6}]},
             save_project_fn=lambda: {"saved": True},
         )
         self.assertEqual(summary["temps"]["30"]["verdict"], "INFEASIBLE_OPPOSITE_SIGN")

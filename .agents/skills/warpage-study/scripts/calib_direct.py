@@ -491,6 +491,17 @@ def validate_direct_cfg(direct_cfg: Dict[str, Any]) -> List[str]:
             errs.append(f"INVALID_CONFIG: tol_um must be a finite number >= 0, got {tol_val}.")
     except (TypeError, ValueError):
         errs.append(f"INVALID_CONFIG: tol_um must be numeric, got {tol_val!r}.")
+    if "baseline_cte_ppm" in direct_cfg and isinstance(direct_cfg.get("baseline_cte_ppm"), dict):
+        for _bk, _bv in direct_cfg["baseline_cte_ppm"].items():
+            if isinstance(_bv, bool):
+                errs.append(f"INVALID_CONFIG: baseline_cte_ppm[{_bk}] must be numeric, got {_bv!r}.")
+                continue
+            try:
+                _bf = float(_bv)
+                if not math.isfinite(_bf):
+                    errs.append(f"INVALID_CONFIG: baseline_cte_ppm[{_bk}] must be finite, got {_bv!r}.")
+            except (TypeError, ValueError):
+                errs.append(f"INVALID_CONFIG: baseline_cte_ppm[{_bk}] must be numeric, got {_bv!r}.")
     if "system_map" in direct_cfg and direct_cfg.get("system_map") is not None and not isinstance(direct_cfg.get("system_map"), dict):
         errs.append("INVALID_CONFIG: system_map must be a dict mapping leg -> Workbench system name.")
     cal_legs = list(direct_cfg.get("cal_legs") or [])
@@ -611,27 +622,35 @@ def run_direct_study(
         mm = C.compare_material_snapshots(exp_snap, act_snap)
         if mm:
             baseline_mismatches[mat_name] = mm
-    # Pre-write point-level check: when baseline snapshot exists for an active material,
-    # ensure every active temp point is present AND matches baseline_cte_ppm BEFORE any write!
+    # Pre-write point-level check: require snapshot, target temp point, finite values,
+    # and matching baseline_cte_ppm for EVERY active temperature BEFORE the first write!
     for _t in temps_c:
         _tk = f"{_t:g}"
         _mn = tunables_by_temp.get(_tk, str(direct_cfg.get("default_material", "EMC_A01")))
         _snap = baseline_snaps.get(_mn)
-        if _snap is not None:
-            _tbl = _snap.get("secant_cte_table") or []
-            _pt_rows = [
-                r for r in _tbl
-                if isinstance(r, dict) and r.get("temp_c") is not None and abs(float(r["temp_c"]) - float(_t)) < 1e-4
-            ]
-            if not _pt_rows:
-                baseline_mismatches.setdefault(_mn, []).append(f"BASELINE_SNAPSHOT_POINT_MISSING:{_mn}@{_tk}C")
-            elif _tk in baseline_cte_ppm:
-                _snap_ppm = float(_pt_rows[0]["cte_per_c"]) * 1.0e6
-                _cfg_ppm = float(baseline_cte_ppm[_tk])
-                if abs(_snap_ppm - _cfg_ppm) > 1.0e-3:
-                    baseline_mismatches.setdefault(_mn, []).append(
-                        f"BASELINE_CTE_CONFLICT:{_mn}@{_tk}C snap={_snap_ppm:g} cfg={_cfg_ppm:g}"
-                    )
+        if _tk not in baseline_cte_ppm:
+            baseline_mismatches.setdefault(_mn, []).append(f"BASELINE_CTE_MISSING:{_mn}@{_tk}C")
+        if _snap is None:
+            baseline_mismatches.setdefault(_mn, []).append(f"BASELINE_SNAPSHOT_MISSING:{_mn}@{_tk}C")
+            continue
+        _tbl = _snap.get("secant_cte_table") or []
+        _pt_rows = [
+            r for r in _tbl
+            if isinstance(r, dict) and r.get("temp_c") is not None and abs(float(r["temp_c"]) - float(_t)) < 1e-4
+        ]
+        if not _pt_rows:
+            baseline_mismatches.setdefault(_mn, []).append(f"BASELINE_SNAPSHOT_POINT_MISSING:{_mn}@{_tk}C")
+        elif _tk in baseline_cte_ppm:
+            _snap_ppm = float(_pt_rows[0]["cte_per_c"]) * 1.0e6
+            _cfg_ppm = float(baseline_cte_ppm[_tk])
+            if not math.isfinite(_snap_ppm) or not math.isfinite(_cfg_ppm):
+                baseline_mismatches.setdefault(_mn, []).append(
+                    f"BASELINE_CTE_NON_FINITE:{_mn}@{_tk}C snap={_snap_ppm!r} cfg={_cfg_ppm!r}"
+                )
+            elif abs(_snap_ppm - _cfg_ppm) > 1.0e-3:
+                baseline_mismatches.setdefault(_mn, []).append(
+                    f"BASELINE_CTE_CONFLICT:{_mn}@{_tk}C snap={_snap_ppm:g} cfg={_cfg_ppm:g}"
+                )
     _write_json(
         os.path.join(direct_dir, "baseline_check.json"),
         {
