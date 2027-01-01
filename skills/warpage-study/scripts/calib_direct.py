@@ -571,15 +571,34 @@ def run_direct_study(
 
     # 2. Full baseline verification (auto-capture ANY missing tracked material snapshot!)
     baseline_snaps: Dict[str, Dict[str, Any]] = dict(direct_cfg.get("baseline_snapshots") or {})
+    def _snap_has_temp(snap_obj: Any, target_temp: float) -> bool:
+        if not isinstance(snap_obj, dict):
+            return False
+        tbl = snap_obj.get("secant_cte_table") or []
+        return any(
+            isinstance(r, dict) and r.get("temp_c") is not None and abs(float(r["temp_c"]) - float(target_temp)) < 1e-4
+            for r in tbl
+        )
+
     active_temp_keys = {f"{t:g}" for t in temps_c}
     required_mats = sorted({tunables_by_temp[tk] for tk in active_temp_keys if tk in tunables_by_temp})
     tracked_set = sorted(
         set(required_mats)
         | ({str(direct_cfg.get("default_material"))} if direct_cfg.get("default_material") else set())
     )
+    # Map each active material to the active temperatures it must cover in secant_cte_table
+    required_temps_by_mat: Dict[str, List[float]] = {}
+    for _t in temps_c:
+        _tk = f"{_t:g}"
+        _mn = tunables_by_temp.get(_tk, str(direct_cfg.get("default_material", "EMC_A01")))
+        required_temps_by_mat.setdefault(_mn, []).append(float(_t))
+
     auto_captured_baseline = False
     for tm in tracked_set:
-        if tm in baseline_snaps:
+        req_ts = required_temps_by_mat.get(tm) or []
+        existing = baseline_snaps.get(tm)
+        has_all_pts = (existing is not None) and all(_snap_has_temp(existing, rt) for rt in req_ts)
+        if has_all_pts:
             continue
         try:
             sn = ed_snapshot_fn(tm)
@@ -693,6 +712,9 @@ def run_direct_study(
         all_temps_have_baseline = bool(baseline_cte_ppm) and all(f"{t:g}" in baseline_cte_ppm for t in temps_c)
         r_ok = all_temps_have_baseline
         for _t_key, _b_cte in baseline_cte_ppm.items():
+            # Never overwrite temperatures/materials that were NOT part of this run (--temps filter)
+            if _t_key not in active_temp_keys:
+                continue
             _mat_name = tunables_by_temp.get(_t_key, str(direct_cfg.get("default_material", "EMC_A01")))
             try:
                 _set_cte_and_refresh(_mat_name, float(_t_key), _b_cte)
@@ -709,7 +731,11 @@ def run_direct_study(
             except Exception as _sn_exc:
                 mismatches[_mat_name] = [f"SNAPSHOT_READ_FAILED: {_sn_exc}"]
         checked = sorted(baseline_snaps.keys())
-        coverage_ok = bool(checked) and all(m in checked for m in required_mats)
+        pts_ok = all(
+            all(_snap_has_temp(baseline_snaps.get(m), rt) for rt in (required_temps_by_mat.get(m) or []))
+            for m in required_mats
+        )
+        coverage_ok = bool(checked) and all(m in checked for m in required_mats) and pts_ok
         v_ok = coverage_ok and (len(mismatches) == 0)
         v_status = (
             "VERIFIED" if (coverage_ok and v_ok and r_ok)
@@ -1394,6 +1420,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.mock:
         direct_cfg["data_status"] = "MOCK"
         cte_state: Dict[Tuple[str, float], float] = {}
+        _m_tunables = {str(k): str(v) for k, v in (direct_cfg.get("tunables_by_temp") or {}).items()}
+        _m_def_mat = str(direct_cfg.get("default_material", "EMC_A01"))
+        for _tk, _bv in (direct_cfg.get("baseline_cte_ppm") or {}).items():
+            cte_state[(_m_tunables.get(str(_tk), _m_def_mat), float(_tk))] = float(_bv)
 
         def _mock_set_cte(mat: str, temp_c: float, cte_ppm: float) -> None:
             cte_state[(mat, float(temp_c))] = float(cte_ppm)
