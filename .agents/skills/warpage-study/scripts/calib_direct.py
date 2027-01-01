@@ -569,19 +569,25 @@ def run_direct_study(
     baseline_cte_ppm: Dict[str, float] = {str(k): float(v) for k, v in (direct_cfg.get("baseline_cte_ppm") or {}).items()}
     measured_uz: Dict[str, Dict[str, float]] = direct_cfg.get("measured_uz_range_um") or {}
 
-    # 2. Full baseline verification (Tref, E(T), nu(T), Density, Secant CTE(T) -> Review P1 #12 + #23 auto-capture)
+    # 2. Full baseline verification (auto-capture ANY missing tracked material snapshot!)
     baseline_snaps: Dict[str, Dict[str, Any]] = dict(direct_cfg.get("baseline_snapshots") or {})
+    active_temp_keys = {f"{t:g}" for t in temps_c}
+    required_mats = sorted({tunables_by_temp[tk] for tk in active_temp_keys if tk in tunables_by_temp})
+    tracked_set = sorted(
+        set(required_mats)
+        | ({str(direct_cfg.get("default_material"))} if direct_cfg.get("default_material") else set())
+    )
     auto_captured_baseline = False
-    if not baseline_snaps:
-        tracked_set = sorted(set(tunables_by_temp.values()) | ({str(direct_cfg.get("default_material"))} if direct_cfg.get("default_material") else set()))
-        for tm in tracked_set:
-            try:
-                sn = ed_snapshot_fn(tm)
-                if isinstance(sn, dict) and (sn.get("secant_cte_table") or sn.get("elasticity_table") or sn.get("tref_c") is not None):
-                    baseline_snaps[tm] = sn
-                    auto_captured_baseline = True
-            except Exception:
-                pass
+    for tm in tracked_set:
+        if tm in baseline_snaps:
+            continue
+        try:
+            sn = ed_snapshot_fn(tm)
+            if isinstance(sn, dict) and (sn.get("secant_cte_table") or sn.get("elasticity_table") or sn.get("tref_c") is not None):
+                baseline_snaps[tm] = sn
+                auto_captured_baseline = True
+        except Exception:
+            pass
     baseline_mismatches: Dict[str, List[str]] = {}
     for mat_name, exp_snap in baseline_snaps.items():
         act_snap = ed_snapshot_fn(mat_name)
@@ -681,6 +687,41 @@ def run_direct_study(
         if ed_refresh_fn is not None:
             ed_refresh_fn()
         return res
+
+    def _restore_verify_and_save() -> Tuple[bool, bool, bool, str, List[str], Dict[str, List[str]]]:
+        """Shared restore -> snapshot readback -> full-coverage check -> save gate."""
+        all_temps_have_baseline = bool(baseline_cte_ppm) and all(f"{t:g}" in baseline_cte_ppm for t in temps_c)
+        r_ok = all_temps_have_baseline
+        for _t_key, _b_cte in baseline_cte_ppm.items():
+            _mat_name = tunables_by_temp.get(_t_key, str(direct_cfg.get("default_material", "EMC_A01")))
+            try:
+                _set_cte_and_refresh(_mat_name, float(_t_key), _b_cte)
+            except Exception as _re_exc:
+                r_ok = False
+                _log_direct("ERROR", f"baseline restore failed for {_mat_name}@{_t_key}C: {_re_exc}")
+        mismatches: Dict[str, List[str]] = {}
+        for _mat_name, _exp_snap in baseline_snaps.items():
+            try:
+                _act_snap = ed_snapshot_fn(_mat_name)
+                _mm = C.compare_material_snapshots(_exp_snap, _act_snap)
+                if _mm:
+                    mismatches[_mat_name] = _mm
+            except Exception as _sn_exc:
+                mismatches[_mat_name] = [f"SNAPSHOT_READ_FAILED: {_sn_exc}"]
+        checked = sorted(baseline_snaps.keys())
+        coverage_ok = bool(checked) and all(m in checked for m in required_mats)
+        v_ok = coverage_ok and (len(mismatches) == 0)
+        v_status = (
+            "VERIFIED" if (coverage_ok and v_ok and r_ok)
+            else ("UNVERIFIED_NO_SNAPSHOT" if not checked else "RESTORE_MISMATCH")
+        )
+        if r_ok and v_ok:
+            sv_res = save_project_fn()
+            s_ok = bool(sv_res.get("saved")) if isinstance(sv_res, dict) else bool(sv_res)
+        else:
+            s_ok = False
+            _log_direct("ERROR", f"skipping save_project_fn: restore_ok={r_ok} verify_ok={v_ok} checked={checked} required={required_mats}")
+        return r_ok, s_ok, v_ok, v_status, checked, mismatches
 
     try:
         # 3. STAGE A: Calibration (per-temperature independent)
@@ -1005,23 +1046,11 @@ def run_direct_study(
             aborted_reason = f"RuntimeError: {rt_err}"
             overall = "ERROR"
             _log_direct("ERROR", f"run_direct_study aborted: {aborted_reason}")
-            _restore_ok_exc = bool(baseline_cte_ppm) and all(f"{t:g}" in baseline_cte_ppm for t in temps_c)
-            if not _restore_ok_exc:
-                _log_direct("ERROR", "baseline_cte_ppm missing for one or more temps; skipping save on abort")
-            for _t_key, _b_cte in baseline_cte_ppm.items():
-                _mat_name = tunables_by_temp.get(_t_key, str(direct_cfg.get("default_material", "EMC_A01")))
-                try:
-                    _set_cte_and_refresh(_mat_name, float(_t_key), _b_cte)
-                except Exception as _re_exc:
-                    _restore_ok_exc = False
-                    _log_direct("ERROR", f"baseline restore failed for {_mat_name}@{_t_key}C: {_re_exc}")
-            if _restore_ok_exc:
-                try:
-                    save_project_fn()
-                except Exception as _sv_exc:
-                    _log_direct("ERROR", f"save after abort restore failed: {_sv_exc}")
+            try:
+                _restore_verify_and_save()
+            except Exception as _rv_exc:
+                _log_direct("ERROR", f"abort restore/verify failed: {_rv_exc}")
             raise
-        # 6. RESTORE baseline CTE AFTER DOE, save, and verify readback (clean_saved MUST include verify_ok and checked_mats!)
     except StopIteration as stop:
         overall = str(stop)
         aborted_reason = str(stop)
@@ -1029,23 +1058,12 @@ def run_direct_study(
         overall = "ERROR"
         aborted_reason = f"{type(exc).__name__}: {exc}"
         _log_direct("ERROR", f"run_direct_study aborted: {aborted_reason}")
-        # Always attempt restore before re-raising; only save if baseline complete & restore succeeded!
-        _restore_ok_exc = bool(baseline_cte_ppm) and all(f"{t:g}" in baseline_cte_ppm for t in temps_c)
-        if not _restore_ok_exc:
-            _log_direct("ERROR", "baseline_cte_ppm missing for one or more temps; skipping save on abort")
-        for _t_key, _b_cte in baseline_cte_ppm.items():
-            _mat_name = tunables_by_temp.get(_t_key, str(direct_cfg.get("default_material", "EMC_A01")))
-            try:
-                _set_cte_and_refresh(_mat_name, float(_t_key), _b_cte)
-            except Exception as _re_exc:
-                _restore_ok_exc = False
-                _log_direct("ERROR", f"baseline restore failed for {_mat_name}@{_t_key}C: {_re_exc}")
-        if _restore_ok_exc:
-            try:
-                save_project_fn()
-            except Exception as _sv_exc:
-                _log_direct("ERROR", f"save after abort restore failed: {_sv_exc}")
+        try:
+            _restore_verify_and_save()
+        except Exception as _rv_exc:
+            _log_direct("ERROR", f"abort restore/verify failed: {_rv_exc}")
         raise
+    # 6. RESTORE baseline CTE AFTER DOE, verify readback across ALL tracked materials, THEN save!
     pause_checkpoint_gate(
         direct_dir=direct_dir,
         label="restore",
@@ -1056,35 +1074,7 @@ def run_direct_study(
         wait_fn=pause_wait_fn,
         in_flight=False,
     )
-    all_temps_have_baseline = bool(baseline_cte_ppm) and all(f"{t:g}" in baseline_cte_ppm for t in temps_c)
-    restore_ok = all_temps_have_baseline
-    for t_key, b_cte in baseline_cte_ppm.items():
-        mat_name = tunables_by_temp.get(t_key, str(direct_cfg.get("default_material", "EMC_A01")))
-        try:
-            _set_cte_and_refresh(mat_name, float(t_key), b_cte)
-        except Exception:
-            restore_ok = False
-
-    # Verify material readback BEFORE saving — never save unverified or unrestored state!
-    restore_mismatches: Dict[str, List[str]] = {}
-    for mat_name, exp_snap in baseline_snaps.items():
-        act_snap = ed_snapshot_fn(mat_name)
-        mm = C.compare_material_snapshots(exp_snap, act_snap)
-        if mm:
-            restore_mismatches[mat_name] = mm
-    checked_mats = sorted(baseline_snaps.keys())
-    verify_ok_restore = (len(restore_mismatches) == 0)
-    verify_status = (
-        "VERIFIED" if (checked_mats and verify_ok_restore and restore_ok)
-        else ("UNVERIFIED_NO_SNAPSHOT" if not checked_mats else "RESTORE_MISMATCH")
-    )
-
-    if restore_ok and verify_ok_restore and checked_mats:
-        sv_res = save_project_fn()
-        save_ok = bool(sv_res.get("saved")) if isinstance(sv_res, dict) else bool(sv_res)
-    else:
-        save_ok = False
-        _log_direct("ERROR", f"skipping save_project_fn: restore_ok={restore_ok} verify_ok={verify_ok_restore} checked={checked_mats}")
+    restore_ok, save_ok, verify_ok_restore, verify_status, checked_mats, restore_mismatches = _restore_verify_and_save()
 
     clean_saved = bool(restore_ok and save_ok and verify_ok_restore and checked_mats)
 
@@ -1342,7 +1332,7 @@ def summary_to_exit_code(summary: Dict[str, Any], strict: bool = False) -> int:
     ov = str((summary or {}).get("overall") or "")
     if ov in ("INVALID_CONFIG", "LOCK_MISMATCH"):
         return 2
-    if ov == "RESTORE_MISMATCH":
+    if ov == "RESTORE_MISMATCH" or str((summary or {}).get("restore_status") or "") == "RESTORE_MISMATCH":
         return 6
     if not strict:
         return 0

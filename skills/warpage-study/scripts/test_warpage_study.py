@@ -73,6 +73,12 @@ class TestWarpageStudy(unittest.TestCase):
     def test_full_cal_verify_doe_restore_order_and_unified_residual(self) -> None:
         call_order: List[str] = []
         cfg = self._base_direct_cfg()
+        cfg["baseline_snapshots"]["SUB_NEG_CTE"] = {
+            "tref_c": 175.0,
+            "density_kg_m3": 2100.0,
+            "elasticity_table": [{"temp_c": 250.0, "youngs_pa": 1.2e10, "poissons_ratio": 0.25}],
+            "secant_cte_table": [{"temp_c": 250.0, "cte_per_c": -1.2e-4}],
+        }
 
         def solve_fn(leg: str, temp: float, mat: str, cte: float, rnd: int, prep: bool, out_dir: str) -> Dict[str, Any]:
             call_order.append(f"solve:{leg}:{temp:g}:{cte:g}:prep={prep}")
