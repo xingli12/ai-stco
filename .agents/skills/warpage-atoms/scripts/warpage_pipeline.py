@@ -459,7 +459,7 @@ def validate_and_normalize_plan(
             "secant_cte_per_c": ctes_per_c,
         })
 
-    plan.setdefault("_boundary_converted_materials", converted_defs)
+    plan["_boundary_converted_materials"] = converted_defs
     return plan, errors, warnings
 
 
@@ -1558,14 +1558,15 @@ def apply_materials_spec(plan: Dict[str, Any], spec_path: str) -> Dict[str, Any]
             "name": str(name),
             "density_kg_m3": rho,
             "tref_c": tref,
-            "table": [
-                {"temp_c": 25.0, "youngs_mpa": e_mpa, "poisson": nu, "cte_ppm": cte_ppm},
-                {"temp_c": 250.0, "youngs_mpa": e_mpa, "poisson": nu, "cte_ppm": cte_ppm},
-            ],
+            "temps_c": [25.0, 250.0],
+            "youngs_mpa": [e_mpa, e_mpa],
+            "poissons_ratio": [nu, nu],
+            "secant_cte_ppm": [cte_ppm, cte_ppm],
         }
         by_name[str(name)] = entry
     mats["definitions"] = list(by_name.values())
-    # Force boundary conversion recomputation after override
+    # Force boundary conversion recomputation after override (stored at plan root!)
+    plan.pop("_boundary_converted_materials", None)
     mats.pop("_boundary_converted_materials", None)
     return plan
 

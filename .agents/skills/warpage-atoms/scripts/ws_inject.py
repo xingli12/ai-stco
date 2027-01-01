@@ -229,6 +229,7 @@ def inject_mech_slot_direct_tcp(
     (started via bridge.ensure_mech_listener), keeping the Workbench UI thread 100% free!
     Uses async_ack=True so neither Workbench nor socket waits block HUD/watchdog polling.
     """
+    import re as _re
     import uuid
 
     out_dir = os.path.dirname(os.path.abspath(result_json_path))
@@ -238,8 +239,22 @@ def inject_mech_slot_direct_tcp(
     script_file = os.path.join(out_dir, f"slot_{slot_name}_{req_id}_mech_tcp.py")
     req_result_path = os.path.join(out_dir, f"slot_{slot_name}_{req_id}_result.json")
 
+    # Redirect bundled script's out_path to match req_result_path so sender, script & poller agree!
+    req_out_esc = os.path.abspath(req_result_path).replace("\\", "\\\\").replace('"', '\\"')
+    patched_script, n_sub = _re.subn(
+        r'^(\s*out_path\s*=\s*)"[^"]*"',
+        lambda m: f'{m.group(1)}"{req_out_esc}"',
+        script_code,
+        count=1,
+        flags=_re.MULTILINE,
+    )
+    if n_sub == 0:
+        # Unbundled script fallback: poll result_json_path directly so we never deadlock on mismatch
+        req_result_path = os.path.abspath(result_json_path)
+        patched_script = script_code
+
     with open(script_file, "w", encoding="utf-8") as sf:
-        sf.write(script_code)
+        sf.write(patched_script)
 
     start_ts = time.time()
     payload = {

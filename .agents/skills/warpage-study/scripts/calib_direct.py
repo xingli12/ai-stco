@@ -21,6 +21,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import json
+import math
 import os
 import shutil
 import sys
@@ -482,8 +483,8 @@ def validate_direct_cfg(direct_cfg: Dict[str, Any]) -> List[str]:
                 errs.append(f"INVALID_CONFIG: temps_c[{idx}] must be numeric, got {t!r}.")
     tol_val = direct_cfg.get("tol_um", 1.0)
     try:
-        if isinstance(tol_val, bool) or float(tol_val) < 0.0:
-            errs.append(f"INVALID_CONFIG: tol_um must be >= 0, got {tol_val}.")
+        if isinstance(tol_val, bool) or not math.isfinite(float(tol_val)) or float(tol_val) < 0.0:
+            errs.append(f"INVALID_CONFIG: tol_um must be a finite number >= 0, got {tol_val}.")
     except (TypeError, ValueError):
         errs.append(f"INVALID_CONFIG: tol_um must be numeric, got {tol_val!r}.")
     if "system_map" in direct_cfg and direct_cfg.get("system_map") is not None and not isinstance(direct_cfg.get("system_map"), dict):
@@ -533,8 +534,8 @@ def run_direct_study(
         _write_json(os.path.join(direct_dir, "summary.json"), res_cfg)
         return res_cfg
 
-    # 0b. Project lock check (#07): fail-closed when project is locked and inputs were tampered
-    lock_file = os.path.join(project_dir, "02_state", "lock.json")
+    # 0b. Project lock check (#07): uses canonical 01_specs/run_plan.lock.json matching orchestrator.py!
+    lock_file = os.path.join(project_dir, "01_specs", "run_plan.lock.json")
     if os.path.isfile(lock_file) and not bool(direct_cfg.get("allow_unlocked", False)):
         lock_ok, lock_errs = O.verify_lock(project_dir)
         if not lock_ok:
@@ -995,6 +996,19 @@ def run_direct_study(
             aborted_reason = str(rt_err)
             overall = "SOLVE_FAILED"
         else:
+            aborted_reason = f"RuntimeError: {rt_err}"
+            overall = "ERROR"
+            _log_direct("ERROR", f"run_direct_study aborted: {aborted_reason}")
+            for _t_key, _b_cte in baseline_cte_ppm.items():
+                _mat_name = tunables_by_temp.get(_t_key, str(direct_cfg.get("default_material", "EMC_A01")))
+                try:
+                    _set_cte_and_refresh(_mat_name, float(_t_key), _b_cte)
+                except Exception:
+                    pass
+            try:
+                save_project_fn()
+            except Exception:
+                pass
             raise
         # 6. RESTORE baseline CTE AFTER DOE, save, and verify readback (clean_saved MUST include verify_ok and checked_mats!)
     except StopIteration as stop:

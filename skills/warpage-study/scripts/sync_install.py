@@ -65,23 +65,32 @@ def main() -> int:
         print(f"[FAIL] Staging copy failed (existing install untouched): {exc}", file=sys.stderr)
         return 3
     had_existing = os.path.exists(DST_SKILL)
+    moved_old_to_bak = False
+    placed_new = False
+    rollback_failed = False
     try:
         if had_existing:
             os.replace(DST_SKILL, bak_dir)
+            moved_old_to_bak = True
         os.replace(stage_dir, DST_SKILL)
+        placed_new = True
         if _run_check(DST_SKILL) != 0:
             raise RuntimeError("target check_all failed")
     except Exception as exc:
         print(f"[FAIL] Swap/verify failed, rolling back: {exc}", file=sys.stderr)
-        if os.path.exists(DST_SKILL):
+        if placed_new and os.path.exists(DST_SKILL):
             shutil.rmtree(DST_SKILL, ignore_errors=True)
         if os.path.exists(stage_dir):
             shutil.rmtree(stage_dir, ignore_errors=True)
-        if had_existing and os.path.exists(bak_dir):
-            os.replace(bak_dir, DST_SKILL)
+        if moved_old_to_bak and os.path.exists(bak_dir):
+            try:
+                os.replace(bak_dir, DST_SKILL)
+            except Exception as rb_exc:
+                rollback_failed = True
+                print(f"[CRITICAL] Rollback failed! Backup preserved at: {bak_dir} ({rb_exc})", file=sys.stderr)
         return 1
     finally:
-        if os.path.exists(bak_dir):
+        if not rollback_failed and os.path.exists(bak_dir):
             shutil.rmtree(bak_dir, ignore_errors=True)
     print(f"[SYNC OK] {len(src_m)} files synced & verified -> {DST_SKILL}")
     return 0

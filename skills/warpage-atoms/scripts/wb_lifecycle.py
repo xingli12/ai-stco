@@ -274,8 +274,12 @@ def graceful_close_wb(
     shutdown_error: Optional[str] = None
     if client is not None and hasattr(client, "shutdown"):
         try:
-            client.shutdown(save_before_close=save_before_close, wbpj_path=wbpj_path)
-            shutdown_sent = True
+            sd_res = client.shutdown(save_before_close=save_before_close, wbpj_path=wbpj_path)
+            if save_before_close and isinstance(sd_res, dict) and sd_res.get("saved_before_close") is False:
+                shutdown_sent = False
+                shutdown_error = "BRIDGE_SAVE_BEFORE_CLOSE_FAILED"
+            else:
+                shutdown_sent = True
         except Exception as exc:
             shutdown_sent = False
             shutdown_error = str(exc)

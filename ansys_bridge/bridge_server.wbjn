@@ -1662,11 +1662,13 @@ def tool_shutdown(params):
     global _SHUTDOWN_PENDING
     save_first = bool(params.get("save_before_close", False))
     wbpj_path = params.get("wbpj_path")
+    saved_ok = False
     if save_first:
-        tool_close_project({"save_before_close": True, "wbpj_path": wbpj_path})
+        close_res = tool_close_project({"save_before_close": True, "wbpj_path": wbpj_path})
+        saved_ok = bool(close_res.get("saved_before_close", False))
     # Defer stopping listener/HUD until after TCP response is flushed back to client
     _SHUTDOWN_PENDING = True
-    return {"shutdown_initiated": True, "saved_before_close": save_first}
+    return {"shutdown_initiated": True, "saved_before_close": saved_ok}
 
 
 def tool_ensure_mech_listener(params):

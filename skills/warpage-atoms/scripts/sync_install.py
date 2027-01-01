@@ -111,23 +111,32 @@ def sync_skill_directory(src_skill_dir: str, dst_skill_dir: str, run_target_chec
         return 3
 
     had_existing = os.path.exists(dst_abs)
+    moved_old_to_bak = False
+    placed_new = False
+    rollback_failed = False
     try:
         if had_existing:
             os.replace(dst_abs, bak_dir)
+            moved_old_to_bak = True
         os.replace(stage_dir, dst_abs)
+        placed_new = True
         if run_target_check and _run_check_all_in(dst_abs) != 0:
             raise RuntimeError("target check_all failed")
     except Exception as exc:
         print(f"[FAIL] Swap/verify failed, rolling back: {exc}", file=sys.stderr)
-        if os.path.exists(dst_abs):
+        if placed_new and os.path.exists(dst_abs):
             shutil.rmtree(dst_abs, ignore_errors=True)
         if os.path.exists(stage_dir):
             shutil.rmtree(stage_dir, ignore_errors=True)
-        if had_existing and os.path.exists(bak_dir):
-            os.replace(bak_dir, dst_abs)
+        if moved_old_to_bak and os.path.exists(bak_dir):
+            try:
+                os.replace(bak_dir, dst_abs)
+            except Exception as rb_exc:
+                rollback_failed = True
+                print(f"[CRITICAL] Rollback failed! Backup preserved at: {bak_dir} ({rb_exc})", file=sys.stderr)
         return 1
     finally:
-        if os.path.exists(bak_dir):
+        if not rollback_failed and os.path.exists(bak_dir):
             shutil.rmtree(bak_dir, ignore_errors=True)
 
     print(f"[SYNC OK] {len(src_manifest)} files synced & verified -> {dst_abs}")

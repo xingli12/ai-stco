@@ -79,13 +79,15 @@ def build_report_md(summary: Dict[str, Any], source: str = "real_solve") -> str:
     elif raw_status == "REAL" or raw_source == "real_solve":
         effective_source = "real_solve"
     else:
-        effective_source = source
-    data_status = raw_status or ("REAL" if effective_source == "real_solve" else "MOCK")
+        effective_source = "mock" if source == "mock" else "unverified"
+    data_status = raw_status or ("REAL" if effective_source == "real_solve" else ("MOCK" if effective_source == "mock" else "UNVERIFIED"))
     verify_rows_check = list(summary.get("verify") or [])
+    verify_rows_ok = bool(verify_rows_check) and all(bool(r.get("passed")) for r in verify_rows_check if isinstance(r, dict))
     verify_passed = (
         summary.get("overall") == "PASS"
         and bool(summary.get("clean_saved", False))
-        and (summary.get("verify_ok") is True if "verify_ok" in summary else bool(verify_rows_check))
+        and (summary.get("verify_ok") is not False)
+        and verify_rows_ok
     )
     converged_all = bool(temps) and all((v or {}).get("verdict") == "CONVERGED" for v in temps.values())
     q_level = ST.determine_qualification_level(
