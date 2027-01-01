@@ -581,17 +581,15 @@ def run_direct_study(
         )
 
     active_temp_keys = {f"{t:g}" for t in temps_c}
-    required_mats = sorted({tunables_by_temp[tk] for tk in active_temp_keys if tk in tunables_by_temp})
-    tracked_set = sorted(
-        set(required_mats)
-        | ({str(direct_cfg.get("default_material"))} if direct_cfg.get("default_material") else set())
-    )
-    # Map each active material to the active temperatures it must cover in secant_cte_table
+    # Derive required materials directly from the actual material used by each active temp
+    # (covering explicit tunables_by_temp, config default_material, AND built-in "EMC_A01"!).
     required_temps_by_mat: Dict[str, List[float]] = {}
     for _t in temps_c:
         _tk = f"{_t:g}"
         _mn = tunables_by_temp.get(_tk, str(direct_cfg.get("default_material", "EMC_A01")))
         required_temps_by_mat.setdefault(_mn, []).append(float(_t))
+    required_mats = sorted(required_temps_by_mat.keys())
+    tracked_set = list(required_mats)
 
     auto_captured_baseline = False
     for tm in tracked_set:
