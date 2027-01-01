@@ -257,6 +257,7 @@ def graceful_close_wb(
     save_before_close: bool = True,
     wbpj_path: Optional[str] = None,
     kill_own_tree: bool = True,
+    allow_force_kill_on_save_error: bool = False,
     wait_timeout_sec: float = 3.0,
     poll_interval_sec: float = 0.5,
     pid_alive_fn: Optional[Any] = None,
@@ -264,23 +265,27 @@ def graceful_close_wb(
 ) -> Dict[str, Any]:
     """
     Graceful shutdown protocol:
-    1. Save & shutdown via bridge (never close unsaved dirty project!)
+    1. Save & shutdown via bridge (never force-kill an unsaved dirty project!)
     2. Briefly poll own RunWB2_pid (default 3s, since bridge tool_shutdown stops TCP/HUD
        without terminating RunWB2.exe itself—longer waits just idle-hang every run)
-    3. Force-terminate own PID tree ONLY if still alive after graceful wait or shutdown failed.
+    3. Force-terminate own PID tree ONLY if still alive, allowed, and not blocked by save error.
     """
     shutdown_sent = False
+    shutdown_error: Optional[str] = None
     if client is not None and hasattr(client, "shutdown"):
         try:
             client.shutdown(save_before_close=save_before_close, wbpj_path=wbpj_path)
             shutdown_sent = True
-        except Exception:
+        except Exception as exc:
             shutdown_sent = False
+            shutdown_error = str(exc)
 
     own_pid = int((proc_record or {}).get("RunWB2_pid", 0))
     alive_check = pid_alive_fn if pid_alive_fn is not None else _is_pid_alive
     exited_gracefully = False
     force_killed = False
+    kill_blocked_reason: Optional[str] = None
+    kill_returncode: Optional[int] = None
     killed_pid: Optional[int] = None
 
     if own_pid > 0 and own_pid != os.getpid():
@@ -297,22 +302,32 @@ def graceful_close_wb(
             exited_gracefully = not alive_check(own_pid)
 
         if not exited_gracefully and kill_own_tree:
-            if force_kill_fn is not None:
-                force_kill_fn(own_pid)
-                force_killed = True
-                killed_pid = own_pid
+            if save_before_close and not shutdown_sent and not allow_force_kill_on_save_error:
+                kill_blocked_reason = "SAVE_OR_SHUTDOWN_FAILED_KEEP_PROCESS"
+            elif force_kill_fn is not None:
+                res_k = force_kill_fn(own_pid)
+                if res_k is False:
+                    force_killed = False
+                    kill_returncode = 1
+                else:
+                    force_killed = True
+                    kill_returncode = 0
+                    killed_pid = own_pid
             else:
                 try:
-                    subprocess.run(
+                    proc = subprocess.run(
                         ["taskkill", "/PID", str(own_pid), "/T", "/F"],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=20,
                     )
-                    force_killed = True
-                    killed_pid = own_pid
-                except Exception:
-                    pass
+                    kill_returncode = int(proc.returncode)
+                    if proc.returncode == 0:
+                        force_killed = True
+                        killed_pid = own_pid
+                except Exception as exc:
+                    kill_returncode = -1
+                    shutdown_error = shutdown_error or str(exc)
 
     if proc_record and proc_record.get("port"):
         try:
@@ -322,8 +337,11 @@ def graceful_close_wb(
 
     return {
         "shutdown_sent": shutdown_sent,
+        "shutdown_error": shutdown_error,
         "exited_gracefully": exited_gracefully,
         "force_killed": force_killed,
+        "kill_blocked_reason": kill_blocked_reason,
+        "kill_returncode": kill_returncode,
         "terminated_own_pid": killed_pid,
     }
 
@@ -360,7 +378,7 @@ def _self_test() -> int:
     assert r_a["shutdown_sent"] is True and r_a["exited_gracefully"] is True
     assert r_a["force_killed"] is False and kills_a == []
 
-    # (b) shutdown fails & PID stays alive -> force kill own PID
+    # (b) shutdown/save fails & PID stays alive with save_before_close=True -> MUST NOT force-kill unsaved project!
     class _FailClient:
         def shutdown(self, **kw: Any) -> None:
             raise RuntimeError("boom")
@@ -369,13 +387,29 @@ def _self_test() -> int:
     r_b = graceful_close_wb(
         _FailClient(),
         proc_record={"RunWB2_pid": 999992},
+        save_before_close=True,
         wait_timeout_sec=0.1,
         poll_interval_sec=0.05,
         pid_alive_fn=lambda pid: True,
         force_kill_fn=lambda pid: kills_b.append(pid),
     )
     assert r_b["shutdown_sent"] is False and r_b["exited_gracefully"] is False
-    assert r_b["force_killed"] is True and kills_b == [999992]
+    assert r_b["force_killed"] is False and kills_b == []
+    assert r_b["kill_blocked_reason"] == "SAVE_OR_SHUTDOWN_FAILED_KEEP_PROCESS"
+
+    # (c) explicit allow_force_kill_on_save_error=True -> force kill own PID
+    kills_c: List[int] = []
+    r_c = graceful_close_wb(
+        _FailClient(),
+        proc_record={"RunWB2_pid": 999993},
+        save_before_close=True,
+        allow_force_kill_on_save_error=True,
+        wait_timeout_sec=0.1,
+        poll_interval_sec=0.05,
+        pid_alive_fn=lambda pid: True,
+        force_kill_fn=lambda pid: kills_c.append(pid),
+    )
+    assert r_c["shutdown_sent"] is False and r_c["force_killed"] is True and kills_c == [999993]
 
     td = tempfile.mkdtemp(prefix="wb_life_test_")
     try:

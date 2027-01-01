@@ -89,12 +89,13 @@ def preflight_check_cases_spec(spec: Dict[str, Any]) -> List[str]:
     seen_ids = set()
     for c_idx, case in enumerate(cases):
         cid = str(case.get("case_id") or "").strip()
+        cid_key = cid.lower()
         if not cid:
             errors.append(f"cases[{c_idx}] missing 'case_id'.")
-        elif cid in seen_ids:
-            errors.append(f"Duplicate case_id '{cid}'.")
+        elif cid_key in seen_ids:
+            errors.append(f"Duplicate/case-colliding case_id '{cid}'.")
         else:
-            seen_ids.add(cid)
+            seen_ids.add(cid_key)
 
         if "temp_c" not in case:
             errors.append(f"Case '{cid or c_idx}' missing 'temp_c'.")

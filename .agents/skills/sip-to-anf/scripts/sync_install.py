@@ -41,17 +41,43 @@ def main() -> int:
     if _run_check(SRC_SKILL) != 0:
         return 1
     src_m = _md5_manifest(SRC_SKILL)
-    if os.path.exists(DST_SKILL):
-        shutil.rmtree(DST_SKILL)
     os.makedirs(os.path.dirname(DST_SKILL), exist_ok=True)
-    shutil.copytree(SRC_SKILL, DST_SKILL, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".repo_root"))
-    with open(os.path.join(DST_SKILL, ".repo_root"), "w", encoding="utf-8") as mf:
-        mf.write(REPO_ROOT + "\n")
-    if src_m != _md5_manifest(DST_SKILL):
-        print("[FAIL] MD5 mismatch after copy.", file=sys.stderr)
+    stage_dir = f"{DST_SKILL}.staging.{os.getpid()}"
+    bak_dir = f"{DST_SKILL}.bak.{os.getpid()}"
+    for _p in (stage_dir, bak_dir):
+        if os.path.exists(_p):
+            shutil.rmtree(_p, ignore_errors=True)
+    try:
+        shutil.copytree(SRC_SKILL, stage_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".repo_root"))
+        with open(os.path.join(stage_dir, ".repo_root"), "w", encoding="utf-8") as mf:
+            mf.write(REPO_ROOT + "\n")
+        if src_m != _md5_manifest(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            print("[FAIL] MD5 mismatch in staging directory.", file=sys.stderr)
+            return 3
+    except Exception as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        print(f"[FAIL] Staging copy failed (existing install untouched): {exc}", file=sys.stderr)
         return 3
-    if _run_check(DST_SKILL) != 0:
+    had_existing = os.path.exists(DST_SKILL)
+    try:
+        if had_existing:
+            os.replace(DST_SKILL, bak_dir)
+        os.replace(stage_dir, DST_SKILL)
+        if _run_check(DST_SKILL) != 0:
+            raise RuntimeError("target check_all failed")
+    except Exception as exc:
+        print(f"[FAIL] Swap/verify failed, rolling back: {exc}", file=sys.stderr)
+        if os.path.exists(DST_SKILL):
+            shutil.rmtree(DST_SKILL, ignore_errors=True)
+        if os.path.exists(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if had_existing and os.path.exists(bak_dir):
+            os.replace(bak_dir, DST_SKILL)
         return 1
+    finally:
+        if os.path.exists(bak_dir):
+            shutil.rmtree(bak_dir, ignore_errors=True)
     print(f"[SYNC OK] {len(src_m)} files synced & verified -> {DST_SKILL}")
     return 0
 

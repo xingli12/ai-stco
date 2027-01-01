@@ -352,13 +352,15 @@ def evaluate_solve_health(
     warnings: List[str] = []
     verdict = "HEALTHY"
 
-    if abs(float(temp_c) - float(tref_c)) <= 1e-6:
+    if not math.isfinite(float(temp_c)) or not math.isfinite(float(tref_c)):
+        verdict = "NON_FINITE_TEMPERATURE"
+    elif abs(float(temp_c) - float(tref_c)) <= 1e-6:
         verdict = "ZERO_DELTA_T"
     elif int(thermal_condition_count) != 1:
         verdict = "LOAD_STACK_OR_MISSING"
     elif int(surface_node_count) <= 0:
         verdict = "EMPTY_SURFACE_NODES"
-    elif uz_range_um is None or float(uz_range_um) < 1e-3:
+    elif uz_range_um is None or not math.isfinite(float(uz_range_um)) or float(uz_range_um) < 1e-3:
         verdict = "ZERO_OR_NOISE_WARPAGE"
     else:
         if abs(float(reaction_force_z_n)) > float(reaction_force_warn_threshold_n):

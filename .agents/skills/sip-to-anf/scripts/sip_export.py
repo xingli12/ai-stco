@@ -128,9 +128,10 @@ def run_sip_to_anf(
             json.dump(manifest, f, ensure_ascii=False, indent=2)
         return 4, manifest
 
-    # Real export hook ready for licensed AEDT/SIwave 2020 R2 environments
+    # Real export hook ready for licensed AEDT/SIwave 2020 R2 environments (probe-only; no ANF written yet)
     manifest = {
-        "status": "READY_FOR_SIWAVE_EXPORT",
+        "status": "ENV_READY_NOT_EXPORTED",
+        "exported": False,
         "ecad_python": interp,
         "ecad_python_source": src,
         "source_sip": os.path.abspath(sip_path),

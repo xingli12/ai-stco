@@ -133,7 +133,10 @@ class TestWarpageStudy(unittest.TestCase):
             lambda m: cfg["baseline_snapshots"][m],
             lambda: {"saved": True},
         )
-        self.assertEqual(summary["overall"], "PASS")
+        # Empty verify_legs cannot pass overall verification (P0 #03), while calibration itself converged!
+        self.assertEqual(summary["temps"]["25"]["verdict"], "CONVERGED")
+        self.assertFalse(summary["verify_ok"])
+        self.assertEqual(summary["overall"], "NOT_CONVERGED")
         # First solve prepped (True); after mesh interrupt invalidated round, retry MUST re-prep (True)!
         self.assertEqual(prep_flags, [True, True])
 
@@ -346,7 +349,10 @@ class TestWarpageStudy(unittest.TestCase):
             confirm_fn=lambda changes: True,
             pause_wait_fn=pause_wait,
         )
-        self.assertEqual(summary["overall"], "PASS")
+        # Empty verify_legs cannot pass overall verification (P0 #03), while calibration adopted 12.8 and converged!
+        self.assertEqual(summary["temps"]["25"]["verdict"], "CONVERGED")
+        self.assertFalse(summary["verify_ok"])
+        self.assertEqual(summary["overall"], "NOT_CONVERGED")
         self.assertEqual(seen_solve_ctes, [12.8])
         self.assertAlmostEqual(summary["temps"]["25"]["final_cte_ppm"], 12.8, places=4)
         self.assertGreaterEqual(refresh_calls["n"], 1)

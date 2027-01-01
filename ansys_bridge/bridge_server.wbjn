@@ -87,10 +87,12 @@ def json_dumps(data_obj):
 # ==============================================================================
 # 2. Global Bridge State (Kept in globals() to prevent .NET GC collection)
 # ==============================================================================
-BRIDGE_HOST = os.environ.get("ANSYS_BRIDGE_HOST", "0.0.0.0")
+BRIDGE_HOST = os.environ.get("ANSYS_BRIDGE_HOST", "127.0.0.1")
 BRIDGE_PORT = int(os.environ.get("ANSYS_BRIDGE_PORT", "18080"))
 BRIDGE_TOKEN = os.environ.get("ANSYS_BRIDGE_TOKEN", "").strip()
 ALLOW_CUSTOM_EXEC = os.environ.get("ANSYS_BRIDGE_ALLOW_CUSTOM_EXEC", "1").strip() != "0"
+if BRIDGE_HOST not in ("127.0.0.1", "localhost", "::1") and not BRIDGE_TOKEN:
+    raise RuntimeError("REFUSE_REMOTE_BIND_WITHOUT_TOKEN: set ANSYS_BRIDGE_TOKEN when ANSYS_BRIDGE_HOST is non-loopback.")
 IPC_TEMP_DIR = Path.Combine(Path.GetTempPath(), "ansys_2020r2_ai_bridge")
 if not os.path.exists(IPC_TEMP_DIR):
     os.makedirs(IPC_TEMP_DIR)
@@ -2043,6 +2045,11 @@ def _tcp_listener_worker():
         client = None
         try:
             client = _TCP_LISTENER.AcceptTcpClient()
+            try:
+                client.ReceiveTimeout = 30000
+                client.SendTimeout = 30000
+            except Exception:
+                pass
             stream = client.GetStream()
             reader = StreamReader(stream, UTF8_NO_BOM)
             writer = StreamWriter(stream, UTF8_NO_BOM)

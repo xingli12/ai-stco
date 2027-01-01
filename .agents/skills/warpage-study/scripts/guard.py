@@ -40,6 +40,13 @@ def check_double_open(
                 errors="replace",
                 timeout=15,
             )
+            if r.returncode != 0:
+                return {
+                    "status": "WARN",
+                    "exit_code": 0,
+                    "matches": [],
+                    "reason": f"process probe failed rc={r.returncode}: {(r.stderr or '').strip()[:200]}",
+                }
             txt = (r.stdout or "").strip()
             if not txt:
                 procs = []

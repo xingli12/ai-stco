@@ -342,6 +342,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise ValueError(args.cmd)
 
     print(json.dumps(out, ensure_ascii=False, indent=2))
+    if isinstance(out, dict) and str(out.get("status") or "").upper() in ("REJECTED", "FAIL", "ERROR", "BLOCKED"):
+        return 2
     return 0
 
 

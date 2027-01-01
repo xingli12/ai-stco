@@ -200,8 +200,8 @@ def evaluate_round_verdict(residuals_by_leg: Dict[str, Optional[float]], tol_um:
     if any(v > tol_um for v in vals) and any(v < -tol_um for v in vals):
         return "INFEASIBLE_OPPOSITE_SIGN"
     # Unified residual = sim - meas:
-    # all > 0 => sim too high (need adjustment to lower warpage); all < 0 => sim too low.
-    return "ITERATING_SIM_HIGH" if all(v > 0 for v in vals) else "ITERATING_SIM_LOW"
+    # Classify direction using out-of-tolerance residuals (not mixed in-tolerance signs).
+    return "ITERATING_SIM_HIGH" if any(v > tol_um for v in vals) else "ITERATING_SIM_LOW"
 
 
 def merge_calib_state(
@@ -533,6 +533,15 @@ def run_direct_study(
         _write_json(os.path.join(direct_dir, "summary.json"), res_cfg)
         return res_cfg
 
+    # 0b. Project lock check (#07): fail-closed when project is locked and inputs were tampered
+    lock_file = os.path.join(project_dir, "02_state", "lock.json")
+    if os.path.isfile(lock_file) and not bool(direct_cfg.get("allow_unlocked", False)):
+        lock_ok, lock_errs = O.verify_lock(project_dir)
+        if not lock_ok:
+            res_lk = {"overall": "LOCK_MISMATCH", "lock_errors": lock_errs}
+            _write_json(os.path.join(direct_dir, "summary.json"), res_lk)
+            return res_lk
+
     # 1. Anti-circular evidence check
     ev_ok, ev_verdict, ev_status = C.evidence_check(direct_cfg.get("measured_source"))
     if not ev_ok:
@@ -594,11 +603,39 @@ def run_direct_study(
             pass
         print(f"[{tag}] {msg}", flush=True)
 
-    resume_path = os.path.join(direct_dir, "resume_state.json")
+    data_mode = str(direct_cfg.get("data_status") or "").strip().upper()
+    is_mock_mode = (data_mode == "MOCK")
+    resume_filename = "resume_state_mock.json" if is_mock_mode else "resume_state.json"
+    resume_path = os.path.join(direct_dir, resume_filename)
     resume_state = _read_json(resume_path)
-    done_solves: Dict[str, Dict[str, Any]] = dict(resume_state.get("solves") or {})
+    raw_cached_solves = dict(resume_state.get("solves") or {})
+    if is_mock_mode:
+        done_solves: Dict[str, Dict[str, Any]] = raw_cached_solves
+    else:
+        # Never reuse mock/untagged cached solves inside a real run
+        done_solves = {
+            k: v for k, v in raw_cached_solves.items()
+            if isinstance(v, dict) and str(v.get("source") or "").lower() == "real_solve"
+        }
     prepped_legs: Set[str] = set(resume_state.get("prepped_legs") or [])
     cursor_holder = {"seq": int(resume_state.get("interrupt_cursor", 0))}
+
+    # #08: Drain pending interrupts BEFORE checking resume cache so mesh/prep edits invalidate stale solves!
+    pending_irqs = IL.read_interrupts_since(direct_dir, cursor_holder["seq"])
+    for irq in pending_irqs:
+        seq_i = int(irq.get("seq", 0))
+        if seq_i > cursor_holder["seq"]:
+            cursor_holder["seq"] = seq_i
+        op_i = str(irq.get("op") or "").lower()
+        scope_i = str(irq.get("invalidation_scope") or "").lower()
+        tgt_leg = str((irq.get("target") or {}).get("leg") or "").strip()
+        if op_i in ("set_mesh_size", "regen_mesh", "set_body_material", "set_dd_scope") or scope_i in ("mesh", "prep", "geometry", "material"):
+            if tgt_leg:
+                prepped_legs.discard(tgt_leg)
+                done_solves = {k: v for k, v in done_solves.items() if tgt_leg not in k}
+            else:
+                prepped_legs.clear()
+                done_solves.clear()
 
     plan_csv_rows: List[Dict[str, Any]] = []
     temp_results: Dict[str, Dict[str, Any]] = {}
@@ -820,11 +857,12 @@ def run_direct_study(
                 "residuals_um": round_residuals,
             }
 
-        # Merge across FULL profile temperature list
-        cal_state = merge_calib_state(direct_dir, temp_results, temps_c)
+        # Merge across FULL profile temperature list (not narrowed --temps subset!)
+        full_temps_list = [float(t) for t in (direct_cfg.get("full_temps_c") or temps_c)]
+        cal_state = merge_calib_state(direct_dir, temp_results, full_temps_list)
 
-        # 4. STAGE B2: Independent verification legs (if declared)
-        verify_ok = True
+        # 4. STAGE B2: Independent verification legs (must be non-empty & disjoint from cal_legs for PASS)
+        verify_ok = bool(verify_legs) and len(set(verify_legs) & set(cal_legs)) == 0
         verify_records: List[Dict[str, Any]] = []
         for temp in temps_c:
             t_key = f"{temp:g}"
@@ -958,11 +996,26 @@ def run_direct_study(
             overall = "SOLVE_FAILED"
         else:
             raise
+        # 6. RESTORE baseline CTE AFTER DOE, save, and verify readback (clean_saved MUST include verify_ok and checked_mats!)
     except StopIteration as stop:
         overall = str(stop)
         aborted_reason = str(stop)
-
-    # 6. RESTORE baseline CTE AFTER DOE, save, and verify readback (clean_saved MUST include verify_ok!)
+    except Exception as exc:
+        overall = "ERROR"
+        aborted_reason = f"{type(exc).__name__}: {exc}"
+        _log_direct("ERROR", f"run_direct_study aborted: {aborted_reason}")
+        # Always attempt restore + save + readback before re-raising
+        for _t_key, _b_cte in baseline_cte_ppm.items():
+            _mat_name = tunables_by_temp.get(_t_key, str(direct_cfg.get("default_material", "EMC_A01")))
+            try:
+                _set_cte_and_refresh(_mat_name, float(_t_key), _b_cte)
+            except Exception:
+                pass
+        try:
+            save_project_fn()
+        except Exception:
+            pass
+        raise
     pause_checkpoint_gate(
         direct_dir=direct_dir,
         label="restore",
@@ -996,7 +1049,7 @@ def run_direct_study(
         "VERIFIED" if (checked_mats and verify_ok_restore)
         else ("UNVERIFIED_NO_SNAPSHOT" if not checked_mats else "RESTORE_MISMATCH")
     )
-    clean_saved = bool(restore_ok and save_ok and verify_ok_restore)
+    clean_saved = bool(restore_ok and save_ok and verify_ok_restore and checked_mats)
 
     _write_json(
         os.path.join(direct_dir, "restore_check.json"),
@@ -1024,7 +1077,7 @@ def run_direct_study(
     _write_iteration_plan_csv(os.path.join(direct_dir, "iteration_plan.csv"), plan_csv_rows)
 
     summary = {
-        "overall": overall if clean_saved else "RESTORE_MISMATCH",
+        "overall": overall if (clean_saved or aborted_reason is not None) else "RESTORE_MISMATCH",
         "aborted_reason": aborted_reason,
         "residual_convention": "sim_um - measured_um",
         "clean_saved": clean_saved,
@@ -1033,6 +1086,7 @@ def run_direct_study(
         "prepped_legs": sorted(list(prepped_legs)),
         "verify": verify_records,
         "verify_ok": verify_ok,
+        "data_status": "MOCK" if is_mock_mode else "REAL",
         "doe_state": doe_state,
         "doe_rows": doe_rows,
         "temps": temp_results,
@@ -1302,11 +1356,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         for lk in ("cal_legs", "verify_legs", "doe_legs"):
             if isinstance(direct_cfg.get(lk), list):
                 direct_cfg[lk] = [lg for lg in direct_cfg[lk] if lg in allowed_legs]
+    full_temps_before_filter = [float(t) for t in direct_cfg.get("temps_c", [])]
     if args.temps.strip():
         allowed_t = {float(x.strip()) for x in args.temps.split(",") if x.strip()}
         direct_cfg["temps_c"] = [float(t) for t in direct_cfg["temps_c"] if float(t) in allowed_t]
+        direct_cfg["full_temps_c"] = full_temps_before_filter
 
     if args.mock:
+        direct_cfg["data_status"] = "MOCK"
         cte_state: Dict[Tuple[str, float], float] = {}
 
         def _mock_set_cte(mat: str, temp_c: float, cte_ppm: float) -> None:

@@ -77,31 +77,58 @@ def sync_skill_directory(src_skill_dir: str, dst_skill_dir: str, run_target_chec
         return rc_src
 
     src_manifest = _collect_relative_files(src_abs)
-    if os.path.exists(dst_abs):
-        shutil.rmtree(dst_abs)
+    parent_dir = os.path.dirname(dst_abs)
+    os.makedirs(parent_dir, exist_ok=True)
+    stage_dir = f"{dst_abs}.staging.{os.getpid()}"
+    bak_dir = f"{dst_abs}.bak.{os.getpid()}"
+    for _p in (stage_dir, bak_dir):
+        if os.path.exists(_p):
+            shutil.rmtree(_p, ignore_errors=True)
 
-    os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
-    shutil.copytree(
-        src_abs,
-        dst_abs,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".repo_root"),
-    )
+    # Reject overlapping source/target trees
+    try:
+        if os.path.commonpath([src_abs, dst_abs]) in (src_abs, dst_abs):
+            print("[FAIL] Source and target skill directories cannot overlap.", file=sys.stderr)
+            return 2
+    except ValueError:
+        pass
 
-    # Write .repo_root so installed copy resolves ai_controller from any path depth
-    with open(os.path.join(dst_abs, ".repo_root"), "w", encoding="utf-8") as mf:
-        mf.write(REPO_ROOT + "\n")
-
-    # Step 3: Verify MD5 parity across every copied file
-    dst_manifest = _collect_relative_files(dst_abs)
-    if src_manifest != dst_manifest:
-        print("[FAIL] MD5 mismatch after copy between source and target!", file=sys.stderr)
+    try:
+        shutil.copytree(
+            src_abs,
+            stage_dir,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".repo_root"),
+        )
+        with open(os.path.join(stage_dir, ".repo_root"), "w", encoding="utf-8") as mf:
+            mf.write(REPO_ROOT + "\n")
+        if src_manifest != _collect_relative_files(stage_dir):
+            print("[FAIL] MD5 mismatch in staging directory before swap!", file=sys.stderr)
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            return 3
+    except Exception as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        print(f"[FAIL] Staging copy failed (existing install untouched): {exc}", file=sys.stderr)
         return 3
 
-    # Step 4: Target check_all gate
-    if run_target_check:
-        rc_dst = _run_check_all_in(dst_abs)
-        if rc_dst != 0:
-            return rc_dst
+    had_existing = os.path.exists(dst_abs)
+    try:
+        if had_existing:
+            os.replace(dst_abs, bak_dir)
+        os.replace(stage_dir, dst_abs)
+        if run_target_check and _run_check_all_in(dst_abs) != 0:
+            raise RuntimeError("target check_all failed")
+    except Exception as exc:
+        print(f"[FAIL] Swap/verify failed, rolling back: {exc}", file=sys.stderr)
+        if os.path.exists(dst_abs):
+            shutil.rmtree(dst_abs, ignore_errors=True)
+        if os.path.exists(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if had_existing and os.path.exists(bak_dir):
+            os.replace(bak_dir, dst_abs)
+        return 1
+    finally:
+        if os.path.exists(bak_dir):
+            shutil.rmtree(bak_dir, ignore_errors=True)
 
     print(f"[SYNC OK] {len(src_manifest)} files synced & verified -> {dst_abs}")
     return 0

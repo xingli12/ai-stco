@@ -184,6 +184,7 @@ class TestProjectWBenchmarkFixture(unittest.TestCase):
                 uz = 12.0 - 0.24 * float(cte_ppm) + offset
             return {
                 "status": "PASS",
+                "source": "real_solve",
                 "uz_range_um": round(uz, 4),
                 "signed_bow_um": round(-0.8 * uz, 4),
                 "fit": {"r2": 0.9992, "rms_um": 0.145, "sign": "frown"},

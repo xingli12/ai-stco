@@ -390,9 +390,19 @@ def validate_and_normalize_plan(
     plan = copy.deepcopy(raw_plan)
 
     slots = list(override_slots) if override_slots is not None else list(plan.get("slots") or ALL_ORDERED_SLOTS)
+    seen_slots: set[str] = set()
+    last_slot_rank = -1
     for s in slots:
         if s not in ALL_ORDERED_SLOTS:
             errors.append(f"Unknown slot '{s}'. Valid slots: {ALL_ORDERED_SLOTS}")
+            continue
+        if s in seen_slots:
+            errors.append(f"DUPLICATE_SLOT: slot '{s}' appears more than once in {slots}.")
+        seen_slots.add(s)
+        rk = ALL_ORDERED_SLOTS.index(s)
+        if rk < last_slot_rank:
+            errors.append(f"SLOT_OUT_OF_ORDER: slot '{s}' appears after a later slot in {slots}.")
+        last_slot_rank = rk
     plan["slots"] = slots
 
     bnd = plan.get("boundary_and_load") or {}
@@ -1357,13 +1367,15 @@ def execute_warpage_plan(
     else:
         overall_status = "PASS"
 
-    # Build interactive WebGL 3D HTML & VTU from extracted warpage_mesh_3d.json (or fallback from surface_nodes)
+    # Build interactive WebGL 3D HTML & VTU strictly from extracted warpage_mesh_3d.json.
+    # Never fabricate mock 3D geometry and publish it under source="real_solve".
+    real_mesh_3d: Optional[Dict[str, Any]] = None
+    mesh_3d_status = "OK"
     if os.path.isfile(mesh_3d_path):
         with open(mesh_3d_path, "r", encoding="utf-8") as m3f:
             real_mesh_3d = json.load(m3f)
     else:
-        real_mesh_3d = V3D.build_mock_mesh_3d(plan, nodes)
-        _write_json(mesh_3d_path, real_mesh_3d)
+        mesh_3d_status = "MESH_3D_MISSING"
 
     v_meta_real: Dict[str, Any] = {
         "case_id": case_id,
@@ -1382,8 +1394,9 @@ def execute_warpage_plan(
         v_meta_real["clim_min_um"] = float(clim_min_um)
     if clim_max_um is not None:
         v_meta_real["clim_max_um"] = float(clim_max_um)
-    V3D.export_warpage_html(real_mesh_3d, v_meta_real, html_3d_path)
-    V3D.export_warpage_vtu(real_mesh_3d, vtu_3d_path)
+    if real_mesh_3d is not None:
+        V3D.export_warpage_html(real_mesh_3d, v_meta_real, html_3d_path)
+        V3D.export_warpage_vtu(real_mesh_3d, vtu_3d_path)
     raw_png_views = res_data.get("png_views") or {}
     clean_png_views = {k: v for k, v in raw_png_views.items() if k in ("iso", "top", "bottom", "side") and isinstance(v, str)}
 
@@ -1393,6 +1406,7 @@ def execute_warpage_plan(
         "system_name": sys_name,
         "status": overall_status,
         "source": "real_solve",
+        "mesh_3d_status": mesh_3d_status,
         "tref_c": tref_c,
         "temp_c": temp_c,
         "measure_surface": msurf,
@@ -1500,6 +1514,12 @@ def wait_for_slot_continue(
         return {"paused": False, "slot": slot_name}
     wait_flag = os.path.join(out_dir, f"waiting_{slot_name}.flag")
     cont_flag = os.path.join(out_dir, f"continue_{slot_name}.flag")
+    # Clear any stale continue flag from a prior pause on this same slot
+    if os.path.isfile(cont_flag):
+        try:
+            os.remove(cont_flag)
+        except OSError:
+            pass
     with open(wait_flag, "w", encoding="utf-8") as wf:
         json.dump({"slot": slot_name, "mandatory": mandatory, "ts": _utc_now_iso()}, wf)
     if wait_fn is not None:
@@ -1507,10 +1527,11 @@ def wait_for_slot_continue(
     else:
         while not os.path.isfile(cont_flag):
             time.sleep(poll_sec)
-    try:
-        os.remove(wait_flag)
-    except OSError:
-        pass
+    for _fp in (wait_flag, cont_flag):
+        try:
+            os.remove(_fp)
+        except OSError:
+            pass
     return {"paused": True, "slot": slot_name, "continued_via": cont_flag}
 
 
@@ -1522,27 +1543,30 @@ def apply_materials_spec(plan: Dict[str, Any], spec_path: str) -> Dict[str, Any]
         raise ValueError("--materials-spec JSON must be a mapping {material_name: {E, nu, cte, density}}.")
     mats = plan.setdefault("materials", {})
     defs: List[Dict[str, Any]] = list(mats.get("definitions") or [])
-    by_name = {str(d.get("material_name")): d for d in defs}
+    by_name = {str(d.get("name") or d.get("material_name") or ""): d for d in defs if (d.get("name") or d.get("material_name"))}
     tref = float(mats.get("tref_c", 175.0))
     for name, props in spec.items():
         if not isinstance(props, dict):
             continue
         e_pa = float(props.get("E", 1.0e10))
+        e_mpa = e_pa * 1e-6
         nu = float(props.get("nu", 0.3))
         cte_raw = float(props.get("cte", 1.5e-5))
         cte_ppm = cte_raw * 1e6 if abs(cte_raw) < 1e-2 else cte_raw
         rho = float(props.get("density", 2000.0))
         entry = {
-            "material_name": str(name),
+            "name": str(name),
             "density_kg_m3": rho,
             "tref_c": tref,
-            "temps_c": [25.0, 250.0],
-            "youngs_modulus_pa": [e_pa, e_pa],
-            "poissons_ratio": [nu, nu],
-            "secant_cte_ppm": [cte_ppm, cte_ppm],
+            "table": [
+                {"temp_c": 25.0, "youngs_mpa": e_mpa, "poisson": nu, "cte_ppm": cte_ppm},
+                {"temp_c": 250.0, "youngs_mpa": e_mpa, "poisson": nu, "cte_ppm": cte_ppm},
+            ],
         }
         by_name[str(name)] = entry
     mats["definitions"] = list(by_name.values())
+    # Force boundary conversion recomputation after override
+    mats.pop("_boundary_converted_materials", None)
     return plan
 
 

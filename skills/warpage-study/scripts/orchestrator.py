@@ -139,6 +139,8 @@ def verify_lock(project_dir: str) -> Tuple[bool, List[str]]:
 
 def consume_budget(project_dir: str, count: int = 1) -> Tuple[bool, Dict[str, Any]]:
     """Atomically check and consume solve budget. Returns (allowed, budget_state)."""
+    if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+        raise ValueError(f"consume_budget count must be a positive integer, got {count!r}")
     state_path = os.path.join(project_dir, "02_state", "state.json")
     if not os.path.isfile(state_path):
         # Fail-closed: require explicit initialized budget state

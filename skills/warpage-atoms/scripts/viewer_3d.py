@@ -1734,14 +1734,21 @@ def export_warpage_html(
             f"大网格保护已启用：HTML 抽样渲染 {ds_info['embedded_face_count']}/{ds_info['original_face_count']} 面"
             "（完整精度请用 .vtu）"
         )
-    mesh_json = json.dumps(slim_mesh, ensure_ascii=False, separators=(",", ":"))
-    meta_json = json.dumps(meta_out, ensure_ascii=False, separators=(",", ":"))
+    import html as _html
+    import re as _re
 
-    html = (
-        _HTML_TEMPLATE
-        .replace("__TITLE__", title)
-        .replace("__MESH_JSON__", mesh_json)
-        .replace("__META_JSON__", meta_json)
+    safe_title = _html.escape(title, quote=True)
+    mesh_json = json.dumps(slim_mesh, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    meta_json = json.dumps(meta_out, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    _tokens = {
+        "__TITLE__": safe_title,
+        "__MESH_JSON__": mesh_json,
+        "__META_JSON__": meta_json,
+    }
+    html = _re.sub(
+        r"__TITLE__|__MESH_JSON__|__META_JSON__",
+        lambda m: _tokens[m.group(0)],
+        _HTML_TEMPLATE,
     )
     parent = os.path.dirname(out_html_path)
     if parent:

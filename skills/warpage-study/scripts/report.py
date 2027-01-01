@@ -72,11 +72,26 @@ def _render_group_table(title: str, rows: List[Dict[str, Any]], temp_c: float) -
 def build_report_md(summary: Dict[str, Any], source: str = "real_solve") -> str:
     doe_state = str(summary.get("doe_state", "NOT_RUN"))
     temps = summary.get("temps") or {}
+    raw_status = str(summary.get("data_status") or "").strip().upper()
+    raw_source = str(summary.get("source") or "").strip().lower()
+    if raw_status == "MOCK" or raw_source == "mock":
+        effective_source = "mock"
+    elif raw_status == "REAL" or raw_source == "real_solve":
+        effective_source = "real_solve"
+    else:
+        effective_source = source
+    data_status = raw_status or ("REAL" if effective_source == "real_solve" else "MOCK")
+    verify_rows_check = list(summary.get("verify") or [])
+    verify_passed = (
+        summary.get("overall") == "PASS"
+        and bool(summary.get("clean_saved", False))
+        and (summary.get("verify_ok") is True if "verify_ok" in summary else bool(verify_rows_check))
+    )
     converged_all = bool(temps) and all((v or {}).get("verdict") == "CONVERGED" for v in temps.values())
     q_level = ST.determine_qualification_level(
-        source=source,
+        source=effective_source,
         converged_all=converged_all,
-        verify_ok=(summary.get("overall") == "PASS"),
+        verify_ok=verify_passed,
         doe_state=doe_state,
     )
 
@@ -101,7 +116,6 @@ def build_report_md(summary: Dict[str, Any], source: str = "real_solve") -> str:
     lines.append("")
 
     # §3.5 Direct Calibration Summary Block (data_status alert + measured_source + convergence)
-    data_status = str(summary.get("data_status") or ("REAL" if source == "real_solve" else "MOCK"))
     lines.append("## §3.5 直写标定与数据状态")
     lines.append("")
     if data_status != "REAL":

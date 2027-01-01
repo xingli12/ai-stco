@@ -266,43 +266,50 @@ class TuneSession:
                 after = {"material_name": mat, "temp_c": temp_c, "cte_ppm": cte_ppm, "cte_per_c": cte_ppm * 1e-6}
             elif cmd_id == "set_env_temp":
                 temp_c = float(params["temp_c"])
+                if not hasattr(self.bridge, "env_temp_c"):
+                    raise NotImplementedError("LIVE_BRIDGE_UNSUPPORTED: set_env_temp requires Mechanical RPC or interrupt ledger (not direct bridge attr).")
                 before = {"temp_c": getattr(self.bridge, "env_temp_c", None)}
-                if hasattr(self.bridge, "env_temp_c"):
-                    self.bridge.env_temp_c = temp_c
+                self.bridge.env_temp_c = temp_c
                 after = {"temp_c": temp_c}
             elif cmd_id == "set_cores":
                 cores = int(params["cores"])
                 if cores < 1 or cores > 12:
                     raise ValueError(f"cores must be in 1..12, got {cores}")
+                if not hasattr(self.bridge, "cores"):
+                    raise NotImplementedError("LIVE_BRIDGE_UNSUPPORTED: set_cores requires Mechanical RPC or interrupt ledger (not direct bridge attr).")
                 before = {"cores": getattr(self.bridge, "cores", None)}
-                if hasattr(self.bridge, "cores"):
-                    self.bridge.cores = cores
+                self.bridge.cores = cores
                 after = {"cores": cores}
             elif cmd_id == "set_dd_scope":
                 sc = str(params["scope"])
                 if sc not in ("bottom", "top", "all"):
                     raise ValueError(f"Invalid scope: {sc}")
+                if not hasattr(self.bridge, "dd_scope"):
+                    raise NotImplementedError("LIVE_BRIDGE_UNSUPPORTED: set_dd_scope requires Mechanical RPC or interrupt ledger (not direct bridge attr).")
                 before = {"scope": getattr(self.bridge, "dd_scope", None)}
-                if hasattr(self.bridge, "dd_scope"):
-                    self.bridge.dd_scope = sc
+                self.bridge.dd_scope = sc
                 after = {"scope": sc}
             elif cmd_id == "set_body_material":
                 bname = str(params["body_name"])
                 mname = str(params["material_name"])
-                bm = getattr(self.bridge, "body_materials", {})
+                bm = getattr(self.bridge, "body_materials", None)
+                if not isinstance(bm, dict):
+                    raise NotImplementedError("LIVE_BRIDGE_UNSUPPORTED: set_body_material requires Mechanical RPC (not direct bridge attr).")
                 before = {"body_name": bname, "material_name": bm.get(bname)}
-                if isinstance(bm, dict):
-                    bm[bname] = mname
+                bm[bname] = mname
                 after = {"body_name": bname, "material_name": mname}
             elif cmd_id == "set_mesh_size":
                 sz = parse_length_input_to_mm(params["element_size_mm"])
                 if sz <= 0.0:
                     raise ValueError(f"element_size_mm must be > 0, got {sz}")
+                if not hasattr(self.bridge, "mesh_size_mm"):
+                    raise NotImplementedError("LIVE_BRIDGE_UNSUPPORTED: set_mesh_size requires Mechanical RPC or interrupt ledger (not direct bridge attr).")
                 before = {"element_size_mm": getattr(self.bridge, "mesh_size_mm", None)}
-                if hasattr(self.bridge, "mesh_size_mm"):
-                    self.bridge.mesh_size_mm = sz
+                self.bridge.mesh_size_mm = sz
                 after = {"element_size_mm": sz}
             elif cmd_id == "regen_mesh":
+                if not hasattr(self.bridge, "mesh_nodes"):
+                    raise NotImplementedError("LIVE_BRIDGE_UNSUPPORTED: regen_mesh requires Mechanical RPC.")
                 before = {"mesh_nodes": getattr(self.bridge, "mesh_nodes", None)}
                 after = {"regenerated": True, "mesh_nodes": getattr(self.bridge, "mesh_nodes", None)}
             elif cmd_id == "switch_leg":
@@ -324,6 +331,8 @@ class TuneSession:
             elif cmd_id == "close_wbpj":
                 after = self.bridge.close_project(save_before_close=True)
             elif cmd_id in ("solve", "read_result"):
+                if not hasattr(self.bridge, "is_mock") and not hasattr(self.bridge, "mesh_nodes"):
+                    raise NotImplementedError(f"LIVE_BRIDGE_UNSUPPORTED: {cmd_id} must run via warpage-atoms pipeline/WS channel.")
                 after = {"ok": True, "cmd_id": cmd_id, "leg": leg or self.active_leg}
             else:
                 raise ValueError(f"Unsupported command: {cmd_id}")

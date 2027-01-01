@@ -120,27 +120,33 @@ def build_plans_for_project(project_dir: str, check_only: bool = False) -> Dict[
         if cores < 1 or cores > 12:
             errors.append(f"Case '{cid}' cores={cores} outside 1..12.")
             continue
+        scdoc_val = c.get("scdoc_path") or profile.get("scdoc_path")
+        anf_val = c.get("anf_path") or profile.get("anf_path")
+        geom_block: Dict[str, Any] = {
+            "quarter_symmetry": bool(profile.get("quarter_symmetry", True)),
+            "source": "geometry_file" if scdoc_val else "parametric",
+        }
+        if anf_val:
+            geom_block["anf_path"] = anf_val
+        if scdoc_val:
+            geom_block["scdoc_path"] = scdoc_val
         plan = {
             "case_id": cid,
             "role": str(c.get("role", "doe")),
             "leg": str(c.get("leg", cid)),
-            "geometry": {
-                "quarter_symmetry": bool(profile.get("quarter_symmetry", True)),
-                "anf_path": c.get("anf_path") or profile.get("anf_path"),
-                "geometry_file": c.get("scdoc_path") or profile.get("scdoc_path"),
-            },
+            "geometry": geom_block,
             "materials": {
                 "tref_c": tref_c,
-                "body_material_map": normalize_body_map(c.get("body_map") or body_map),
+                "body_map": normalize_body_map(c.get("body_map") or body_map),
                 "definitions": profile.get("materials") or [],
             },
             "mesh": {
                 "element_size_mm": float(c.get("element_size_mm", profile.get("element_size_mm", 0.4))),
                 "element_order": str(c.get("element_order", profile.get("element_order", "linear"))),
             },
-            "thermal": {"temp_c": temp_c, "tref_c": tref_c},
-            "solve": {"cores": cores, "large_deflection": True},
-            "results": {"measure_surface": str(profile.get("measure_surface", "bottom"))},
+            "boundary_and_load": {"temp_c": temp_c, "tref_c": tref_c},
+            "solver": {"cores": cores, "large_deflection": True},
+            "metrology": {"measure_surface": str(profile.get("measure_surface", "bottom"))},
         }
         out_path = os.path.join(plans_dir, f"plan_{cid}.json")
         if not check_only:
