@@ -2306,23 +2306,40 @@ class CopilotHudForm(WinForms.Form):
         if len(self._log_lines) > 40:
             self._log_lines = self._log_lines[-40:]
         rendered = "\r\n".join(self._log_lines)
-        if rendered != self._last_rendered_log:
-            # Preserve scroll position when user scrolled up; auto-follow only when near bottom or initial render
-            was_empty = (not self._last_rendered_log)
-            prev_len = len(self._last_rendered_log)
-            prev_sel = getattr(self.LogBox, "SelectionStart", prev_len)
-            at_bottom = was_empty or (prev_sel >= max(0, prev_len - 120))
-            self._last_rendered_log = rendered
+        if rendered == self._last_rendered_log:
+            return
+        # Never overwrite LogBox text or yank ScrollToCaret while the user is dragging the scrollbar/selecting text
+        try:
+            if int(WinForms.Control.MouseButtons) != 0:
+                return
+        except Exception:
+            pass
+        prev_rendered = self._last_rendered_log
+        was_empty = (not prev_rendered)
+        prev_len = len(prev_rendered)
+        prev_sel = getattr(self.LogBox, "SelectionStart", prev_len)
+        at_bottom = was_empty or (prev_sel >= max(0, prev_len - 120))
+        self._last_rendered_log = rendered
+        # Prefer incremental AppendText to preserve scrollbar state & prevent flicker
+        if (not was_empty) and rendered.startswith(prev_rendered) and hasattr(self.LogBox, "AppendText"):
+            delta = rendered[len(prev_rendered):]
+            if delta:
+                self.LogBox.AppendText(delta)
+        else:
             self.LogBox.Text = rendered
-            if self.LogBox.IsHandleCreated:
-                if at_bottom:
-                    self.LogBox.SelectionStart = len(rendered)
-                    self.LogBox.SelectionLength = 0
-                    self.LogBox.ScrollToCaret()
-                else:
-                    self.LogBox.SelectionStart = min(prev_sel, len(rendered))
-                    self.LogBox.SelectionLength = 0
-            self.LogBox.Refresh()
+        if self.LogBox.IsHandleCreated:
+            if at_bottom and not getattr(self.LogBox, "Focused", False):
+                self.LogBox.SelectionStart = len(rendered)
+                self.LogBox.SelectionLength = 0
+                self.LogBox.ScrollToCaret()
+            elif at_bottom and was_empty:
+                self.LogBox.SelectionStart = len(rendered)
+                self.LogBox.SelectionLength = 0
+                self.LogBox.ScrollToCaret()
+            elif not rendered.startswith(prev_rendered):
+                self.LogBox.SelectionStart = min(prev_sel, len(rendered))
+                self.LogBox.SelectionLength = 0
+        self.LogBox.Refresh()
 
     def AppendLiveLog(self, line):
         clean = _safe_hud_unicode(line).replace("\x00", "").rstrip()
@@ -2352,6 +2369,8 @@ class CopilotHudForm(WinForms.Form):
                 self._log_byte_offset = 0
                 self._log_lines = []
             if file_size == self._log_byte_offset:
+                # Flush buffered lines once user finishes dragging scrollbar/selecting text
+                self._render_log_lines()
                 return
             f = open(log_path, "rb")
             try:

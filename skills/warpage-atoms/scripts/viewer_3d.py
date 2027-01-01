@@ -646,15 +646,6 @@ let cam = {
 let deformScale = 35.0;
 let explodePct = 0.0;
 
-function initUI() {
-  document.getElementById("caseTitle").textContent = `${META_DATA.case_id || "Warpage"} — DDZ`;
-  document.getElementById("tempLine").textContent =
-    `Tref ${META_DATA.tref_c ?? 175} ℃ → 工况 ${META_DATA.temp_c ?? "--"} ℃ | 测量面: ${META_DATA.measure_surface || "bottom"}`;
-  document.getElementById("meshLine").textContent =
-    `网格: ${META_DATA.mesh_nodes ?? "--"} 节点 / ${META_DATA.mesh_elements ?? "--"} 单元`;
-  document.getElementById("kpiRange").textContent = `${Number(META_DATA.uz_range_um || 0).toFixed(3)} μm`;
-  document.getElementById("kpiBow").textContent = `${Number(META_DATA.signed_bow_um || 0).toFixed(3)} μm`;
-
 function getSymmetryMode() {
   const m = String(MESH_DATA.symmetry_mode || "").toLowerCase().trim();
   if (m === "quarter" || m === "half_x" || m === "half_y" || m === "full") return m;
@@ -672,6 +663,15 @@ function getMirrorQuads(doMirror) {
   if (mode === "quarter") return [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]];
   return [[1.0, 1.0]];
 }
+
+function initUI() {
+  document.getElementById("caseTitle").textContent = `${META_DATA.case_id || "Warpage"} — DDZ`;
+  document.getElementById("tempLine").textContent =
+    `Tref ${META_DATA.tref_c ?? 175} ℃ → 工况 ${META_DATA.temp_c ?? "--"} ℃ | 测量面: ${META_DATA.measure_surface || "bottom"}`;
+  document.getElementById("meshLine").textContent =
+    `网格: ${META_DATA.mesh_nodes ?? "--"} 节点 / ${META_DATA.mesh_elements ?? "--"} 单元`;
+  document.getElementById("kpiRange").textContent = `${Number(META_DATA.uz_range_um || 0).toFixed(3)} μm`;
+  document.getElementById("kpiBow").textContent = `${Number(META_DATA.signed_bow_um || 0).toFixed(3)} μm`;
 
   const symMode = getSymmetryMode();
   if (symMode === "full") {
