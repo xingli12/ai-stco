@@ -430,7 +430,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     </select>
     <label class="chk-row" id="mirrorWrap">
       <input type="checkbox" id="mirrorFull" onchange="rebuildBuffers()" checked />
-      <span>1/4 对称镜像还原整颗封装 (4 象限)</span>
+      <span id="mirrorLabel">1/4 对称镜像还原整颗封装 (4 象限)</span>
     </label>
     <label class="chk-row">
       <input type="checkbox" id="wireframeToggle" onchange="requestRender()" checked />
@@ -505,13 +505,17 @@ const VS_SRC = `
   uniform mat4 uModel;
   uniform float uScale;
   uniform float uExplodeZ;
+  uniform vec2 uMirrorSign;
   varying float vUz;
   varying vec3 vNormal;
   void main() {
     vec3 p = aPos + aDispMm * uScale + vec3(0.0, 0.0, uExplodeZ);
+    p.xy *= uMirrorSign;
     gl_Position = uMVP * vec4(p, 1.0);
     vUz = aUzUm;
-    vNormal = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aNormal;
+    vec3 n = aNormal;
+    n.xy *= uMirrorSign;
+    vNormal = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * n;
   }
 `;
 
@@ -598,6 +602,7 @@ const loc = {
   uModel: gl.getUniformLocation(prog, "uModel"),
   uScale: gl.getUniformLocation(prog, "uScale"),
   uExplodeZ: gl.getUniformLocation(prog, "uExplodeZ"),
+  uMirrorSign: gl.getUniformLocation(prog, "uMirrorSign"),
   uMinUz: gl.getUniformLocation(prog, "uMinUz"),
   uMaxUz: gl.getUniformLocation(prog, "uMaxUz"),
   uAlpha: gl.getUniformLocation(prog, "uAlpha"),
@@ -605,12 +610,27 @@ const loc = {
   uIsWire: gl.getUniformLocation(prog, "uIsWire")
 };
 
+const uintIndexExt = gl.getExtension("OES_element_index_uint");
+let sharedVertexBuf = null;
+let sharedNodeFloats = null; // Float32Array stride=10: [x,y,z, dx_mm,dy_mm,dz_mm, nx,ny,nz, uz_um]
+let sharedNodeCount = 0;
+let useUint32Index = false;
+let indexGlType = gl.UNSIGNED_SHORT;
+let wireDefaultApplied = false;
+
 let bodyVisible = (MESH_DATA.bodies || ["Substrate", "Die", "EMC"]).map(() => true);
 let bodyExplodeOffsetZ = (MESH_DATA.bodies || ["Substrate", "Die", "EMC"]).map(() => 0.0);
 let bodyCenteredRank = (MESH_DATA.bodies || ["Substrate", "Die", "EMC"]).map(() => 0.0);
-let drawGroups = []; // {isEmc, triBuf, wireBuf, triCount, wireCount}
+// Each group holds ELEMENT_ARRAY_BUFFER indices referencing the SINGLE sharedVertexBuf
+let drawGroups = []; // {bodyIdx, isEmc, triBuf, triCount, wireBuf, wireCount}
 let originAxesBuf = null;
-let activeProbeNodes = []; // [{x, y, z, dx, dy, dz, uz, id, body}]
+// Compact typed-array probe/extrema storage (zero per-node JS object allocation!)
+let activeBodyOfNode = null; // Int16Array(nodeCount)
+let activeNodeMask = null;   // Uint8Array(nodeCount)
+let activeMaxIdx = -1;
+let activeMinIdx = -1;
+let activeMaxUz = 0;
+let activeMinUz = 0;
 let curMinUz = META_DATA.uz_min_um || 0;
 let curMaxUz = META_DATA.uz_max_um || 1;
 let bboxCenter = [0, 0, 0];
@@ -635,9 +655,41 @@ function initUI() {
   document.getElementById("kpiRange").textContent = `${Number(META_DATA.uz_range_um || 0).toFixed(3)} μm`;
   document.getElementById("kpiBow").textContent = `${Number(META_DATA.signed_bow_um || 0).toFixed(3)} μm`;
 
-  if (!MESH_DATA.quarter_symmetry) {
+function getSymmetryMode() {
+  const m = String(MESH_DATA.symmetry_mode || "").toLowerCase().trim();
+  if (m === "quarter" || m === "half_x" || m === "half_y" || m === "full") return m;
+  return MESH_DATA.quarter_symmetry ? "quarter" : "full";
+}
+
+function getMirrorQuads(doMirror) {
+  if (!doMirror) return [[1.0, 1.0]];
+  if (Array.isArray(MESH_DATA.symmetry_mirror_quads) && MESH_DATA.symmetry_mirror_quads.length > 0) {
+    return MESH_DATA.symmetry_mirror_quads;
+  }
+  const mode = getSymmetryMode();
+  if (mode === "half_x") return [[1.0, 1.0], [-1.0, 1.0]];
+  if (mode === "half_y") return [[1.0, 1.0], [1.0, -1.0]];
+  if (mode === "quarter") return [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]];
+  return [[1.0, 1.0]];
+}
+
+  const symMode = getSymmetryMode();
+  if (symMode === "full") {
     document.getElementById("mirrorFull").checked = false;
     document.getElementById("mirrorWrap").style.display = "none";
+  } else {
+    const lbl = document.getElementById("mirrorLabel");
+    if (lbl) {
+      if (MESH_DATA.symmetry_label) {
+        lbl.textContent = MESH_DATA.symmetry_label;
+      } else if (symMode === "half_x") {
+        lbl.textContent = "1/2 对称镜像还原整颗封装 (沿 X=0 镜像)";
+      } else if (symMode === "half_y") {
+        lbl.textContent = "1/2 对称镜像还原整颗封装 (沿 Y=0 镜像)";
+      } else {
+        lbl.textContent = "1/4 对称镜像还原整颗封装 (4 象限)";
+      }
+    }
   }
 
   const bt = document.getElementById("bodyToggles");
@@ -668,11 +720,13 @@ function computeBodyExplodeRanks() {
   const bodies = MESH_DATA.bodies || [];
   const zSum = bodies.map(() => 0.0);
   const zCnt = bodies.map(() => 0);
-  for (let i = 0; i < activeProbeNodes.length; i++) {
-    const n = activeProbeNodes[i];
-    if (n.bIdx >= 0 && n.bIdx < bodies.length) {
-      zSum[n.bIdx] += n.z;
-      zCnt[n.bIdx] += 1;
+  const rawNodes = MESH_DATA.nodes || [];
+  const nLen = activeBodyOfNode ? Math.min(rawNodes.length, activeBodyOfNode.length) : 0;
+  for (let i = 0; i < nLen; i++) {
+    const bIdx = activeBodyOfNode[i];
+    if (bIdx >= 0 && bIdx < bodies.length) {
+      zSum[bIdx] += rawNodes[i][2];
+      zCnt[bIdx] += 1;
     }
   }
   const order = bodies.map((nm, idx) => ({
@@ -736,81 +790,201 @@ function updateLegend() {
   }
 }
 
+function _getRawFaces() {
+  if (Array.isArray(MESH_DATA.faces_compact) && MESH_DATA.faces_compact.length > 0) {
+    return MESH_DATA.faces_compact;
+  }
+  return MESH_DATA.faces || [];
+}
+
+function _isEmcBody(bName, bIdx) {
+  if (Array.isArray(MESH_DATA.emc_bodies)) {
+    if (MESH_DATA.emc_bodies.includes(bName) || MESH_DATA.emc_bodies.includes(bIdx)) return true;
+  }
+  if (MESH_DATA.body_roles && typeof MESH_DATA.body_roles === "object") {
+    const role = String(MESH_DATA.body_roles[bName] || MESH_DATA.body_roles[String(bIdx)] || "").toLowerCase();
+    if (role === "emc" || role === "encapsulant" || role === "mold" || role === "enclosure") return true;
+    if (role) return false;
+  }
+  const u = String(bName || "").toUpperCase();
+  if (/(SUBSTRATE|DIE|DAF|CORE|PREPREG|SOLDER|BALL)/.test(u)) return false;
+  return /(EMC|ENCAP|ENCLOSURE|MOLD)/.test(u);
+}
+
+function _ensureSharedVertexBuffer() {
+  if (sharedVertexBuf) return;
+  const nodes = MESH_DATA.nodes || [];
+  const rawFaces = _getRawFaces();
+  const nCount = nodes.length;
+  sharedNodeCount = nCount;
+
+  // Dense mesh (>60k faces): default wireframe OFF so dark edges do not cover surface
+  if (!wireDefaultApplied) {
+    wireDefaultApplied = true;
+    const wfEl = document.getElementById("wireframeToggle");
+    if (wfEl && rawFaces.length > 60000) wfEl.checked = false;
+  }
+
+  useUint32Index = (nCount > 65535);
+  if (useUint32Index && !uintIndexExt) {
+    console.warn("WebGL extension OES_element_index_uint is unavailable; meshes >65535 nodes may clip indices.");
+    useUint32Index = false;
+  }
+  indexGlType = useUint32Index ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
+
+  const vData = new Float32Array(nCount * 10);
+  for (let i = 0; i < nCount; i++) {
+    const nd = nodes[i];
+    const base = i * 10;
+    vData[base] = nd[0];
+    vData[base + 1] = nd[1];
+    vData[base + 2] = nd[2];
+    vData[base + 3] = nd[3] * 1e-3;
+    vData[base + 4] = nd[4] * 1e-3;
+    vData[base + 5] = nd[5] * 1e-3;
+    // normal accumulated below (6,7,8)
+    vData[base + 9] = nd[5];
+  }
+
+  // Accumulate smooth vertex normals once across all faces
+  for (let f = 0; f < rawFaces.length; f++) {
+    const fc = rawFaces[f];
+    let i0, i1, i2;
+    if (Array.isArray(fc)) {
+      if (fc.length < 5) continue;
+      i0 = fc[2]; i1 = fc[3]; i2 = fc[4];
+    } else {
+      const idxs = fc.nodes;
+      if (!idxs || idxs.length < 3) continue;
+      i0 = idxs[0]; i1 = idxs[1]; i2 = idxs[2];
+    }
+    const b0 = i0 * 10, b1 = i1 * 10, b2 = i2 * 10;
+    const ux = vData[b1] - vData[b0], uy = vData[b1 + 1] - vData[b0 + 1], uz = vData[b1 + 2] - vData[b0 + 2];
+    const vx = vData[b2] - vData[b0], vy = vData[b2 + 1] - vData[b0 + 1], vz = vData[b2 + 2] - vData[b0 + 2];
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    vData[b0 + 6] += nx; vData[b0 + 7] += ny; vData[b0 + 8] += nz;
+    vData[b1 + 6] += nx; vData[b1 + 7] += ny; vData[b1 + 8] += nz;
+    vData[b2 + 6] += nx; vData[b2 + 7] += ny; vData[b2 + 8] += nz;
+  }
+  for (let i = 0; i < nCount; i++) {
+    const base = i * 10;
+    const nx = vData[base + 6], ny = vData[base + 7], nz = vData[base + 8];
+    const nl = Math.hypot(nx, ny, nz) || 1.0;
+    vData[base + 6] = nx / nl;
+    vData[base + 7] = ny / nl;
+    vData[base + 8] = nz / nl;
+  }
+
+  sharedNodeFloats = vData;
+  sharedVertexBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, sharedVertexBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, sharedNodeFloats, gl.STATIC_DRAW);
+}
+
+function _makeIndexArray(arr) {
+  return useUint32Index ? new Uint32Array(arr) : new Uint16Array(arr);
+}
+
 function rebuildBuffers() {
   drawGroups.forEach(g => {
     if (g.triBuf) gl.deleteBuffer(g.triBuf);
     if (g.wireBuf) gl.deleteBuffer(g.wireBuf);
   });
   drawGroups = [];
-  activeProbeNodes = [];
+
+  _ensureSharedVertexBuffer();
 
   const scope = document.getElementById("scopeSelect").value;
-  const doMirror = MESH_DATA.quarter_symmetry && document.getElementById("mirrorFull").checked;
-  const quadrants = doMirror ? [[1, 1], [-1, 1], [-1, -1], [1, -1]] : [[1, 1]];
-
-  const nodes = MESH_DATA.nodes || [];
+  const symMode = getSymmetryMode();
+  const doMirror = (symMode !== "full") && document.getElementById("mirrorFull").checked;
+  const rawFaces = _getRawFaces();
   const bodies = MESH_DATA.bodies || ["Body"];
+  const nCount = sharedNodeCount;
+
+  activeBodyOfNode = new Int16Array(nCount);
+  activeNodeMask = new Uint8Array(nCount);
+
+  const perBodyTriIdx = bodies.map(() => []);
+  const perBodyWireIdx = bodies.map(() => []);
+
   let minX = 1e9, minY = 1e9, minZ = 1e9, maxX = -1e9, maxY = -1e9, maxZ = -1e9;
   let minUz = 1e9, maxUz = -1e9;
+  let maxIdx = -1, minIdx = -1;
+  const vData = sharedNodeFloats;
 
-  // Group triangles & edges per body index
-  const perBodyTris = bodies.map(() => []);
-  const perBodyWires = bodies.map(() => []);
-  const seenProbe = new Set();
-
-  for (const fc of (MESH_DATA.faces || [])) {
-    if (scope === "measure" && !fc.on_measure) continue;
-    const bIdx = fc.body_idx || 0;
-    const idxs = fc.nodes;
-    if (!idxs || idxs.length < 3) continue;
-
-    for (let qIdx = 0; qIdx < quadrants.length; qIdx++) {
-      const [sx, sy] = quadrants[qIdx];
-      const flip = (sx * sy) < 0;
-      const ordered = flip ? [...idxs].reverse() : idxs;
-      const pts = ordered.map(i => {
-        const nd = nodes[i];
-        const px = nd[0] * sx, py = nd[1] * sy, pz = nd[2];
-        const dx = nd[3] * 1e-3 * sx, dy = nd[4] * 1e-3 * sy, dz = nd[5] * 1e-3;
-        const uz = nd[5];
-        minX = Math.min(minX, px); maxX = Math.max(maxX, px);
-        minY = Math.min(minY, py); maxY = Math.max(maxY, py);
-        minZ = Math.min(minZ, pz); maxZ = Math.max(maxZ, pz);
-        minUz = Math.min(minUz, uz); maxUz = Math.max(maxUz, uz);
-        const pk = `${bIdx}_${i}_${sx}_${sy}`;
-        if (!seenProbe.has(pk)) {
-          seenProbe.add(pk);
-          activeProbeNodes.push({
-            id: i, bIdx: bIdx, qIdx: qIdx,
-            body: bodies[bIdx] || "Body",
-            x: px, y: py, z: pz, dx, dy, dz, uz
-          });
-        }
-        return { px, py, pz, dx, dy, dz, uz };
-      });
-
-      // Compute face normal
-      const u = [pts[1].px - pts[0].px, pts[1].py - pts[0].py, pts[1].pz - pts[0].pz];
-      const v = [pts[2].px - pts[0].px, pts[2].py - pts[0].py, pts[2].pz - pts[0].pz];
-      let nx = u[1] * v[2] - u[2] * v[1];
-      let ny = u[2] * v[0] - u[0] * v[2];
-      let nz = u[0] * v[1] - u[1] * v[0];
-      const nl = Math.hypot(nx, ny, nz) || 1.0;
-      nx /= nl; ny /= nl; nz /= nl;
-
-      const tArr = perBodyTris[bIdx];
-      for (let k = 1; k < pts.length - 1; k++) {
-        for (const p of [pts[0], pts[k], pts[k + 1]]) {
-          tArr.push(p.px, p.py, p.pz, p.dx, p.dy, p.dz, nx, ny, nz, p.uz);
+  for (let f = 0; f < rawFaces.length; f++) {
+    const fc = rawFaces[f];
+    let bIdx, onMeas, idxs;
+    if (Array.isArray(fc)) {
+      bIdx = fc[0] || 0;
+      onMeas = fc[1] || 0;
+      if (scope === "measure" && !onMeas) continue;
+      const len = fc.length - 2;
+      if (len < 3) continue;
+      const tArr = perBodyTriIdx[bIdx];
+      const wArr = perBodyWireIdx[bIdx];
+      const i0 = fc[2];
+      for (let k = 1; k < len - 1; k++) {
+        tArr.push(i0, fc[2 + k], fc[2 + k + 1]);
+      }
+      for (let k = 0; k < len; k++) {
+        const a = fc[2 + k];
+        const b = fc[2 + ((k + 1) % len)];
+        wArr.push(a, b);
+        if (!activeNodeMask[a]) {
+          activeNodeMask[a] = 1;
+          activeBodyOfNode[a] = bIdx;
         }
       }
-
-      const wArr = perBodyWires[bIdx];
-      for (let k = 0; k < pts.length; k++) {
-        const p1 = pts[k], p2 = pts[(k + 1) % pts.length];
-        wArr.push(p1.px, p1.py, p1.pz, p1.dx, p1.dy, p1.dz, nx, ny, nz, p1.uz);
-        wArr.push(p2.px, p2.py, p2.pz, p2.dx, p2.dy, p2.dz, nx, ny, nz, p2.uz);
+    } else {
+      onMeas = fc.on_measure ? 1 : 0;
+      if (scope === "measure" && !onMeas) continue;
+      bIdx = fc.body_idx || 0;
+      idxs = fc.nodes;
+      if (!idxs || idxs.length < 3) continue;
+      const tArr = perBodyTriIdx[bIdx];
+      const wArr = perBodyWireIdx[bIdx];
+      const i0 = idxs[0];
+      for (let k = 1; k < idxs.length - 1; k++) {
+        tArr.push(i0, idxs[k], idxs[k + 1]);
       }
+      for (let k = 0; k < idxs.length; k++) {
+        const a = idxs[k];
+        const b = idxs[(k + 1) % idxs.length];
+        wArr.push(a, b);
+        if (!activeNodeMask[a]) {
+          activeNodeMask[a] = 1;
+          activeBodyOfNode[a] = bIdx;
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < nCount; i++) {
+    if (!activeNodeMask[i]) continue;
+    const base = i * 10;
+    const px = vData[base], py = vData[base + 1], pz = vData[base + 2], uz = vData[base + 9];
+    if (px < minX) minX = px; if (px > maxX) maxX = px;
+    if (py < minY) minY = py; if (py > maxY) maxY = py;
+    if (pz < minZ) minZ = pz; if (pz > maxZ) maxZ = pz;
+    if (uz > maxUz) { maxUz = uz; maxIdx = i; }
+    if (uz < minUz) { minUz = uz; minIdx = i; }
+  }
+  activeMaxIdx = maxIdx;
+  activeMinIdx = minIdx;
+  activeMaxUz = maxUz;
+  activeMinUz = minUz;
+
+  if (doMirror) {
+    if (symMode === "quarter" || symMode === "half_x") {
+      const mx = Math.max(Math.abs(minX), Math.abs(maxX));
+      minX = -mx; maxX = mx;
+    }
+    if (symMode === "quarter" || symMode === "half_y") {
+      const my = Math.max(Math.abs(minY), Math.abs(maxY));
+      minY = -my; maxY = my;
     }
   }
 
@@ -849,39 +1023,25 @@ function rebuildBuffers() {
   gl.bindBuffer(gl.ARRAY_BUFFER, originAxesBuf);
   gl.bufferData(gl.ARRAY_BUFFER, axVerts, gl.STATIC_DRAW);
 
-  function isEmcBody(bName, bIdx) {
-    if (Array.isArray(MESH_DATA.emc_bodies)) {
-      if (MESH_DATA.emc_bodies.includes(bName) || MESH_DATA.emc_bodies.includes(bIdx)) return true;
-    }
-    if (MESH_DATA.body_roles && typeof MESH_DATA.body_roles === "object") {
-      const role = String(MESH_DATA.body_roles[bName] || MESH_DATA.body_roles[String(bIdx)] || "").toLowerCase();
-      if (role === "emc" || role === "encapsulant" || role === "mold" || role === "enclosure") return true;
-      if (role) return false;
-    }
-    const u = String(bName || "").toUpperCase();
-    if (/(SUBSTRATE|DIE|DAF|CORE|PREPREG|SOLDER|BALL)/.test(u)) return false;
-    return /(EMC|ENCAP|ENCLOSURE|MOLD)/.test(u);
-  }
-
   bodies.forEach((bName, idx) => {
-    const tData = new Float32Array(perBodyTris[idx]);
-    const wData = new Float32Array(perBodyWires[idx]);
-    if (tData.length === 0) return;
+    const tList = perBodyTriIdx[idx];
+    const wList = perBodyWireIdx[idx];
+    if (!tList.length) return;
     const tb = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, tb);
-    gl.bufferData(gl.ARRAY_BUFFER, tData, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, tb);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, _makeIndexArray(tList), gl.STATIC_DRAW);
 
     const wb = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, wb);
-    gl.bufferData(gl.ARRAY_BUFFER, wData, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wb);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, _makeIndexArray(wList), gl.STATIC_DRAW);
 
     drawGroups.push({
       bodyIdx: idx,
-      isEmc: isEmcBody(bName, idx),
+      isEmc: _isEmcBody(bName, idx),
       triBuf: tb,
-      triCount: tData.length / 10,
+      triCount: tList.length,
       wireBuf: wb,
-      wireCount: wData.length / 10
+      wireCount: wList.length
     });
   });
 
@@ -1032,22 +1192,34 @@ function render() {
 
   const xray = document.getElementById("emcXray").checked;
   const showWire = document.getElementById("wireframeToggle").checked;
+  const symMode = getSymmetryMode();
+  const doMirror = (symMode !== "full") && document.getElementById("mirrorFull").checked;
+  const quads = getMirrorQuads(doMirror);
 
-  // Pass 1: Opaque bodies
+  // Bind the SINGLE shared VBO once for all bodies & mirror quadrants
+  if (sharedVertexBuf) bindAttribs(sharedVertexBuf);
+
+  // Pass 1: Opaque bodies (mirror quadrants reuse the exact same geometry buffers via uMirrorSign)
   gl.disable(gl.BLEND);
   gl.depthMask(true);
   for (const g of drawGroups) {
     if (!bodyVisible[g.bodyIdx]) continue;
     if (xray && g.isEmc) continue;
     gl.uniform1f(loc.uExplodeZ, bodyExplodeOffsetZ[g.bodyIdx] || 0.0);
-    bindAttribs(g.triBuf);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.triBuf);
     gl.uniform1i(loc.uIsWire, 0);
     gl.uniform1f(loc.uAlpha, 1.0);
-    gl.drawArrays(gl.TRIANGLES, 0, g.triCount);
+    for (let q = 0; q < quads.length; q++) {
+      gl.uniform2f(loc.uMirrorSign, quads[q][0], quads[q][1]);
+      gl.drawElements(gl.TRIANGLES, g.triCount, indexGlType, 0);
+    }
     if (showWire) {
-      bindAttribs(g.wireBuf);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.wireBuf);
       gl.uniform1i(loc.uIsWire, 1);
-      gl.drawArrays(gl.LINES, 0, g.wireCount);
+      for (let q = 0; q < quads.length; q++) {
+        gl.uniform2f(loc.uMirrorSign, quads[q][0], quads[q][1]);
+        gl.drawElements(gl.LINES, g.wireCount, indexGlType, 0);
+      }
     }
   }
 
@@ -1059,10 +1231,13 @@ function render() {
     for (const g of drawGroups) {
       if (!bodyVisible[g.bodyIdx] || !g.isEmc) continue;
       gl.uniform1f(loc.uExplodeZ, bodyExplodeOffsetZ[g.bodyIdx] || 0.0);
-      bindAttribs(g.triBuf);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.triBuf);
       gl.uniform1i(loc.uIsWire, 0);
       gl.uniform1f(loc.uAlpha, 0.26);
-      gl.drawArrays(gl.TRIANGLES, 0, g.triCount);
+      for (let q = 0; q < quads.length; q++) {
+        gl.uniform2f(loc.uMirrorSign, quads[q][0], quads[q][1]);
+        gl.drawElements(gl.TRIANGLES, g.triCount, indexGlType, 0);
+      }
     }
     gl.depthMask(true);
   }
@@ -1070,6 +1245,7 @@ function render() {
   // Pass 3: Optional 3D model-space origin reference axes (X=red, Y=green, Z=blue)
   const showAxes = document.getElementById("axesToggle").checked;
   if (showAxes && originAxesBuf) {
+    gl.uniform2f(loc.uMirrorSign, 1.0, 1.0);
     bindAttribs(originAxesBuf);
     gl.uniform1f(loc.uScale, 0.0);
     gl.uniform1f(loc.uExplodeZ, 0.0);
@@ -1086,20 +1262,19 @@ function render() {
   updateExtremaMarkers();
 }
 
-function projectNodeToScreen(n, w, h) {
-  const ez = bodyExplodeOffsetZ[n.bIdx] || 0.0;
-  const px = n.x + n.dx * deformScale;
-  const py = n.y + n.dy * deformScale;
-  const pz = n.z + n.dz * deformScale + ez;
+function projectIdxToScreen(idx, w, h) {
+  const base = idx * 10;
+  const bIdx = activeBodyOfNode[idx] || 0;
+  const ez = bodyExplodeOffsetZ[bIdx] || 0.0;
+  const v = sharedNodeFloats;
+  const px = v[base] + v[base + 3] * deformScale;
+  const py = v[base + 1] + v[base + 4] * deformScale;
+  const pz = v[base + 2] + v[base + 5] * deformScale + ez;
   const cx = currentMVP[0]*px + currentMVP[4]*py + currentMVP[8]*pz + currentMVP[12];
   const cy = currentMVP[1]*px + currentMVP[5]*py + currentMVP[9]*pz + currentMVP[13];
   const cw = currentMVP[3]*px + currentMVP[7]*py + currentMVP[11]*pz + currentMVP[15];
   if (cw <= 0.0) return null;
-  return {
-    sx: (cx / cw * 0.5 + 0.5) * w,
-    sy: (-cy / cw * 0.5 + 0.5) * h,
-    cw: cw
-  };
+  return { sx: (cx / cw * 0.5 + 0.5) * w, sy: (-cy / cw * 0.5 + 0.5) * h, cw: cw };
 }
 
 function updateExtremaMarkers() {
@@ -1109,63 +1284,35 @@ function updateExtremaMarkers() {
   const minFlag = document.getElementById("minFlag");
   if (!maxEl || !minEl) return;
 
-  if (!document.getElementById("extremaToggle").checked || !activeProbeNodes.length) {
+  if (!document.getElementById("extremaToggle").checked || !sharedNodeFloats || activeMaxIdx < 0) {
     maxEl.style.display = "none";
     minEl.style.display = "none";
     return;
   }
 
   const w = window.innerWidth, h = window.innerHeight;
-  let maxVal = -1e18, minVal = 1e18;
-  for (let i = 0; i < activeProbeNodes.length; i++) {
-    const n = activeProbeNodes[i];
-    if (!bodyVisible[n.bIdx]) continue;
-    if (n.uz > maxVal) maxVal = n.uz;
-    if (n.uz < minVal) minVal = n.uz;
-  }
+  const maxPt = projectIdxToScreen(activeMaxIdx, w, h);
+  const minPt = projectIdxToScreen(activeMinIdx, w, h);
 
-  // Among symmetric tied extrema (within 1e-4 um), pick the front-most in-viewport node closest to camera
-  const inFrame = pt => (pt && pt.sx >= 36 && pt.sx <= w - 36 && pt.sy >= 28 && pt.sy <= h - 56);
-  let maxBest = null, maxPt = null;
-  let minBest = null, minPt = null;
-  for (let i = 0; i < activeProbeNodes.length; i++) {
-    const n = activeProbeNodes[i];
-    if (!bodyVisible[n.bIdx]) continue;
-    if (Math.abs(n.uz - maxVal) <= 1e-4) {
-      const pt = projectNodeToScreen(n, w, h);
-      if (pt && (!maxPt || (inFrame(pt) && !inFrame(maxPt)) || (inFrame(pt) === inFrame(maxPt) && pt.cw < maxPt.cw))) {
-        maxBest = n; maxPt = pt;
-      }
-    }
-    if (Math.abs(n.uz - minVal) <= 1e-4) {
-      const pt = projectNodeToScreen(n, w, h);
-      if (pt && (!minPt || (inFrame(pt) && !inFrame(minPt)) || (inFrame(pt) === inFrame(minPt) && pt.cw < minPt.cw))) {
-        minBest = n; minPt = pt;
-      }
-    }
-  }
-
-  const placeMarker = (el, flagEl, label, node, pt, preferRight) => {
-    if (!node || !pt || pt.sx < -40 || pt.sx > w + 40 || pt.sy < -40 || pt.sy > h + 40) {
+  const placeMarker = (el, flagEl, label, uzVal, pt, preferRight) => {
+    if (!pt || pt.sx < -40 || pt.sx > w + 40 || pt.sy < -40 || pt.sy > h + 40) {
       el.style.display = "none";
       return;
     }
     el.style.display = "block";
     el.style.left = `${pt.sx.toFixed(1)}px`;
     el.style.top = `${pt.sy.toFixed(1)}px`;
-    const signStr = node.uz >= 0 ? `+${node.uz.toFixed(3)}` : node.uz.toFixed(3);
+    const signStr = uzVal >= 0 ? `+${uzVal.toFixed(3)}` : uzVal.toFixed(3);
     flagEl.textContent = `${label}  ${signStr} μm`;
-
     let useRight = preferRight;
     if (pt.sx < 290) useRight = true;
     else if (pt.sx > w - 330) useRight = false;
-
     flagEl.classList.toggle("place-right", useRight);
     flagEl.classList.toggle("place-left", !useRight);
   };
 
-  placeMarker(maxEl, maxFlag, "Max", maxBest, maxPt, true);
-  placeMarker(minEl, minFlag, "Min", minBest, minPt, false);
+  placeMarker(maxEl, maxFlag, "Max", activeMaxUz, maxPt, true);
+  placeMarker(minEl, minFlag, "Min", activeMinUz, minPt, false);
 }
 
 function drawCornerTriad(right, up, viewDir) {
@@ -1275,39 +1422,53 @@ canvas.addEventListener("wheel", e => {
 
 window.addEventListener("resize", requestRender);
 
+let probeRafPending = false;
+let pendingProbeX = 0, pendingProbeY = 0;
 function updateHoverProbe(mx, my) {
-  const tip = document.getElementById("probeTooltip");
-  if (!activeProbeNodes.length) { tip.style.display = "none"; return; }
-  const w = window.innerWidth, h = window.innerHeight;
-  let best = null, bestD2 = 196; // 14px pick radius
-
-  for (let i = 0; i < activeProbeNodes.length; i++) {
-    const n = activeProbeNodes[i];
-    if (!bodyVisible[n.bIdx]) continue;
-    const ez = bodyExplodeOffsetZ[n.bIdx] || 0.0;
-    const px = n.x + n.dx * deformScale;
-    const py = n.y + n.dy * deformScale;
-    const pz = n.z + n.dz * deformScale + ez;
-    const cx = currentMVP[0]*px + currentMVP[4]*py + currentMVP[8]*pz + currentMVP[12];
-    const cy = currentMVP[1]*px + currentMVP[5]*py + currentMVP[9]*pz + currentMVP[13];
-    const cw = currentMVP[3]*px + currentMVP[7]*py + currentMVP[11]*pz + currentMVP[15];
-    if (cw <= 0.0) continue;
-    const sx = (cx / cw * 0.5 + 0.5) * w;
-    const sy = (-cy / cw * 0.5 + 0.5) * h;
-    const d2 = (sx - mx) * (sx - mx) + (sy - my) * (sy - my);
-    if (d2 < bestD2) { bestD2 = d2; best = n; }
-  }
-  if (best) {
-    tip.style.display = "block";
-    tip.style.left = (mx + 14) + "px";
-    tip.style.top = (my + 14) + "px";
-    tip.innerHTML =
-      `<b>${best.body}</b> (Node #${best.id})<br/>` +
-      `X=${best.x.toFixed(3)}, Y=${best.y.toFixed(3)}, Z=${best.z.toFixed(3)} mm<br/>` +
-      `<span style="color:#38bdf8;font-weight:700;">UZ = ${best.uz.toFixed(4)} μm</span>`;
-  } else {
-    tip.style.display = "none";
-  }
+  pendingProbeX = mx; pendingProbeY = my;
+  if (probeRafPending) return;
+  probeRafPending = true;
+  requestAnimationFrame(() => {
+    probeRafPending = false;
+    const tip = document.getElementById("probeTooltip");
+    if (!sharedNodeFloats || !activeNodeMask) { tip.style.display = "none"; return; }
+    const w = window.innerWidth, h = window.innerHeight;
+    const v = sharedNodeFloats;
+    const bodies = MESH_DATA.bodies || ["Body"];
+    const step = Math.max(1, Math.floor(sharedNodeCount / 20000));
+    let bestIdx = -1, bestD2 = 196; // 14px pick radius
+    for (let i = 0; i < sharedNodeCount; i += step) {
+      if (!activeNodeMask[i]) continue;
+      const bIdx = activeBodyOfNode[i] || 0;
+      if (!bodyVisible[bIdx]) continue;
+      const base = i * 10;
+      const ez = bodyExplodeOffsetZ[bIdx] || 0.0;
+      const px = v[base] + v[base + 3] * deformScale;
+      const py = v[base + 1] + v[base + 4] * deformScale;
+      const pz = v[base + 2] + v[base + 5] * deformScale + ez;
+      const cx = currentMVP[0]*px + currentMVP[4]*py + currentMVP[8]*pz + currentMVP[12];
+      const cy = currentMVP[1]*px + currentMVP[5]*py + currentMVP[9]*pz + currentMVP[13];
+      const cw = currentMVP[3]*px + currentMVP[7]*py + currentMVP[11]*pz + currentMVP[15];
+      if (cw <= 0.0) continue;
+      const sx = (cx / cw * 0.5 + 0.5) * w;
+      const sy = (-cy / cw * 0.5 + 0.5) * h;
+      const d2 = (sx - pendingProbeX) * (sx - pendingProbeX) + (sy - pendingProbeY) * (sy - pendingProbeY);
+      if (d2 < bestD2) { bestD2 = d2; bestIdx = i; }
+    }
+    if (bestIdx >= 0) {
+      const base = bestIdx * 10;
+      const bName = bodies[activeBodyOfNode[bestIdx] || 0] || "Body";
+      tip.style.display = "block";
+      tip.style.left = (pendingProbeX + 14) + "px";
+      tip.style.top = (pendingProbeY + 14) + "px";
+      tip.innerHTML =
+        `<b>${bName}</b> (Node #${bestIdx})<br/>` +
+        `X=${v[base].toFixed(3)}, Y=${v[base + 1].toFixed(3)}, Z=${v[base + 2].toFixed(3)} mm<br/>` +
+        `<span style="color:#38bdf8;font-weight:700;">UZ = ${v[base + 9].toFixed(4)} μm</span>`;
+    } else {
+      tip.style.display = "none";
+    }
+  });
 }
 
 initUI();
@@ -1322,13 +1483,12 @@ fitCamera();
 
 def downsample_mesh_3d_for_html(
     mesh_3d: Dict[str, Any],
-    max_faces: int = 25000,
+    max_faces: int = 2000000,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """
-    Protect browser WebGL from freezing on large 40um meshes (50k-200k+ nodes):
-    - If face count <= max_faces: return mesh_3d unmodified.
-    - Otherwise stride-sample faces (preserving measure-surface faces preferentially),
-      compact referenced nodes, and return downsampling metadata for HUD display.
+    Indexed WebGL handles full 40um meshes (466k+ nodes / 905k+ faces) natively without
+    stride-sampling scatter artifacts. Default max_faces=2,000,000 acts strictly as an
+    extreme safety cap; below max_faces the mesh is embedded intact (downsampled=False).
     """
     nodes = mesh_3d.get("nodes") or []
     faces = mesh_3d.get("faces") or []
@@ -1399,22 +1559,175 @@ def is_emc_body_name(body_name: str, emc_bodies: Sequence[Any] = (), body_roles:
     return any(tok in u for tok in ("EMC", "ENCAP", "ENCLOSURE", "MOLD"))
 
 
+def compact_mesh_for_html(mesh_3d: Dict[str, Any], coord_digits: int = 4, disp_digits: int = 4) -> Dict[str, Any]:
+    """
+    Compact mesh payload for HTML embedding (KPIs/meta MUST already be computed from full precision):
+    - Rounds node coordinates & displacements slightly to shrink HTML size.
+    - Converts dict faces ({body_idx, nodes, on_measure}) into compact arrays
+      ([body_idx, on_measure, i0, i1, i2, ...]) eliminating repeated JSON keys.
+    - Frontend keeps full backward compatibility with legacy dict `faces`.
+    """
+    raw_nodes = mesh_3d.get("nodes") or []
+    raw_faces = mesh_3d.get("faces") or []
+    c_nodes = [
+        [
+            round(float(nd[0]), coord_digits),
+            round(float(nd[1]), coord_digits),
+            round(float(nd[2]), coord_digits),
+            round(float(nd[3]), disp_digits),
+            round(float(nd[4]), disp_digits),
+            round(float(nd[5]), disp_digits),
+        ]
+        for nd in raw_nodes
+    ]
+    c_faces: List[List[int]] = []
+    for fc in raw_faces:
+        if isinstance(fc, list):
+            c_faces.append([int(x) for x in fc])
+        else:
+            b_idx = int(fc.get("body_idx", 0))
+            on_m = 1 if fc.get("on_measure") else 0
+            c_faces.append([b_idx, on_m] + [int(i) for i in (fc.get("nodes") or [])])
+
+    out = {k: v for k, v in mesh_3d.items() if k not in ("nodes", "faces")}
+    out["nodes"] = c_nodes
+    out["faces_compact"] = c_faces
+    return out
+
+
+_SYMMETRY_SPEC = {
+    "quarter": {
+        "mode": "quarter",
+        "quads": [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]],
+        "label": "1/4 对称镜像还原整颗封装 (4 象限)",
+    },
+    "half_x": {
+        "mode": "half_x",
+        "quads": [[1.0, 1.0], [-1.0, 1.0]],
+        "label": "1/2 对称镜像还原整颗封装 (沿 X=0 镜像)",
+    },
+    "half_y": {
+        "mode": "half_y",
+        "quads": [[1.0, 1.0], [1.0, -1.0]],
+        "label": "1/2 对称镜像还原整颗封装 (沿 Y=0 镜像)",
+    },
+    "full": {
+        "mode": "full",
+        "quads": [[1.0, 1.0]],
+        "label": "完整模型 (无对称镜像)",
+    },
+}
+
+
+def _normalize_symmetry_token(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    s = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    if s in ("quarter", "1/4", "q", "xy", "yx", "quarter_symmetry"):
+        return "quarter"
+    if s in ("half_x", "1/2_x", "x", "x0", "sym_x", "yz"):
+        return "half_x"
+    if s in ("half_y", "1/2_y", "y", "y0", "sym_y", "xz"):
+        return "half_y"
+    if s in ("full", "none", "1/1", "off", "no_symmetry", "whole"):
+        return "full"
+    if s == "auto":
+        return "auto"
+    return None
+
+
+def _infer_symmetry_from_nodes(nodes: Sequence[Sequence[float]], tol_ratio: float = 0.02) -> str:
+    if not nodes:
+        return "full"
+    xs = [float(n[0]) for n in nodes]
+    ys = [float(n[1]) for n in nodes]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span_x = max(abs(max_x - min_x), 1e-6)
+    span_y = max(abs(max_y - min_y), 1e-6)
+    tol_x = tol_ratio * span_x
+    tol_y = tol_ratio * span_y
+    x_nonneg = (min_x >= -tol_x and max_x > tol_x)
+    x_nonpos = (max_x <= tol_x and min_x < -tol_x)
+    y_nonneg = (min_y >= -tol_y and max_y > tol_y)
+    y_nonpos = (max_y <= tol_y and min_y < -tol_y)
+    x_one_side = x_nonneg or x_nonpos
+    y_one_side = y_nonneg or y_nonpos
+    x_both = (min_x < -tol_x and max_x > tol_x)
+    y_both = (min_y < -tol_y and max_y > tol_y)
+    if x_one_side and y_one_side:
+        return "quarter"
+    if x_one_side and y_both:
+        return "half_x"
+    if y_one_side and x_both:
+        return "half_y"
+    return "full"
+
+
+def resolve_symmetry_config(
+    mesh_3d: Dict[str, Any],
+    meta: Optional[Dict[str, Any]] = None,
+    symmetry_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve symmetry display mode for HTML mirror rendering.
+
+    Supports: 'quarter' (1/4), 'half_x' (1/2 across X=0), 'half_y' (1/2 across Y=0),
+    'full' (1/1 no mirror), and 'auto' (infer from node XY bounding box).
+    """
+    m_meta = meta or {}
+    tok = (
+        _normalize_symmetry_token(symmetry_mode)
+        or _normalize_symmetry_token(mesh_3d.get("symmetry_mode"))
+        or _normalize_symmetry_token(m_meta.get("symmetry_mode"))
+    )
+    if tok is None:
+        axes = mesh_3d.get("mirror_axes") or mesh_3d.get("symmetry_axes") or m_meta.get("mirror_axes") or m_meta.get("symmetry_axes")
+        if isinstance(axes, (list, tuple)):
+            norm_axes = {str(a).strip().lower().lstrip("+-") for a in axes if str(a).strip()}
+            if "x" in norm_axes and "y" in norm_axes:
+                tok = "quarter"
+            elif "x" in norm_axes:
+                tok = "half_x"
+            elif "y" in norm_axes:
+                tok = "half_y"
+            else:
+                tok = "full"
+    if tok is None:
+        half = mesh_3d.get("half_symmetry") if "half_symmetry" in mesh_3d else m_meta.get("half_symmetry")
+        if isinstance(half, str):
+            tok = _normalize_symmetry_token(half)
+        elif half is True:
+            tok = "auto"
+    if tok is None:
+        tok = "quarter" if bool(mesh_3d.get("quarter_symmetry", False)) else "full"
+    if tok == "auto":
+        tok = _infer_symmetry_from_nodes(mesh_3d.get("nodes") or [])
+    return dict(_SYMMETRY_SPEC.get(tok, _SYMMETRY_SPEC["full"]))
+
+
 def export_warpage_html(
     mesh_3d: Dict[str, Any],
     meta: Dict[str, Any],
     out_html_path: str,
-    max_faces: int = 25000,
+    max_faces: int = 2000000,
+    symmetry_mode: Optional[str] = None,
 ) -> str:
-    """Generate a single-file offline WebGL 3D interactive contour viewer (.html) with large-mesh protection."""
+    """Generate a single-file offline indexed WebGL 3D interactive contour viewer (.html)."""
     title = str(meta.get("case_id") or "Warpage_3D")
+    sym_cfg = resolve_symmetry_config(mesh_3d, meta=meta, symmetry_mode=symmetry_mode)
     slim_mesh, ds_info = downsample_mesh_3d_for_html(mesh_3d, max_faces=max_faces)
+    # Compact payload AFTER full-precision meta/KPIs have been computed by caller
+    slim_mesh = compact_mesh_for_html(slim_mesh)
+    slim_mesh["symmetry_mode"] = sym_cfg["mode"]
+    slim_mesh["symmetry_mirror_quads"] = sym_cfg["quads"]
+    slim_mesh["symmetry_label"] = sym_cfg["label"]
     # Populate explicit emc_bodies metadata if not already provided
     if "emc_bodies" not in slim_mesh:
         bodies_list = list(slim_mesh.get("bodies") or [])
         roles_map = slim_mesh.get("body_roles") if isinstance(slim_mesh.get("body_roles"), dict) else None
-        slim_mesh = dict(slim_mesh)
         slim_mesh["emc_bodies"] = [b for b in bodies_list if is_emc_body_name(str(b), body_roles=roles_map)]
     meta_out = dict(meta)
+    meta_out["symmetry_mode"] = sym_cfg["mode"]
     meta_out["viewer_mesh_stats"] = ds_info
     if ds_info["downsampled"]:
         meta_out["downsampled_notice"] = (
@@ -1472,8 +1785,28 @@ def _self_test() -> int:
         with open(hp, "r", encoding="utf-8") as hf:
             html_out = hf.read()
         assert "META." not in html_out, "Undefined JS variable META. found in viewer_3d HTML (must use META_DATA.)"
+        assert "activeProbeNodes" not in html_out, "Stale activeProbeNodes reference found in viewer_3d HTML"
         assert '"emc_bodies":["Enclosure11"]' in html_out, "Enclosure11 must be classified as emc_bodies for X-Ray"
-        assert "isEmcBody(" in html_out
+        assert "_isEmcBody(" in html_out
+        assert "OES_element_index_uint" in html_out
+        assert "uMirrorSign" in html_out
+        assert "faces_compact" in html_out
+        assert "rawFaces.length > 60000" in html_out
+        assert "getMirrorQuads(" in html_out
+        assert '"symmetry_mode":"quarter"' in html_out
+        # Verify flexible symmetry resolution (1/2 X, 1/2 Y, full, auto)
+        assert resolve_symmetry_config({"symmetry_mode": "half_x"})["quads"] == [[1.0, 1.0], [-1.0, 1.0]]
+        assert resolve_symmetry_config({"symmetry_mode": "half_y"})["quads"] == [[1.0, 1.0], [1.0, -1.0]]
+        assert resolve_symmetry_config({"mirror_axes": ["x"]})["mode"] == "half_x"
+        assert resolve_symmetry_config({"mirror_axes": ["y"]})["mode"] == "half_y"
+        assert resolve_symmetry_config({"mirror_axes": []})["mode"] == "full"
+        half_x_nodes = [[0.0, -5.0, 0.0, 0.0, 0.0, 0.0], [5.0, 5.0, 0.0, 0.0, 0.0, 1.0]]
+        half_y_nodes = [[-5.0, 0.0, 0.0, 0.0, 0.0, 0.0], [5.0, 5.0, 0.0, 0.0, 0.0, 1.0]]
+        full_nodes = [[-5.0, -5.0, 0.0, 0.0, 0.0, 0.0], [5.0, 5.0, 0.0, 0.0, 0.0, 1.0]]
+        assert resolve_symmetry_config({"symmetry_mode": "auto", "nodes": half_x_nodes})["mode"] == "half_x"
+        assert resolve_symmetry_config({"symmetry_mode": "auto", "nodes": half_y_nodes})["mode"] == "half_y"
+        assert resolve_symmetry_config({"symmetry_mode": "auto", "nodes": full_nodes})["mode"] == "full"
+        assert resolve_symmetry_config({"symmetry_mode": "auto", "nodes": mesh["nodes"]})["mode"] == "quarter"
     finally:
         shutil.rmtree(td, ignore_errors=True)
     print("[PASS] viewer_3d self-test")
