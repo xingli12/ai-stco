@@ -178,6 +178,73 @@ class TestWarpageStudy(unittest.TestCase):
         self.assertEqual(summary["restore_status"], "RESTORE_MISMATCH")
         self.assertEqual(summary["overall"], "RESTORE_MISMATCH")
 
+    def test_density_readback_required_only_when_declared(self) -> None:
+        baseline = self._base_direct_cfg()["baseline_snapshots"]["EMC_A01"]
+        without_density = dict(baseline)
+        del without_density["density_kg_m3"]
+        self.assertEqual(C.compare_material_snapshots(without_density, without_density), [])
+        for actual in (without_density, dict(baseline, density_kg_m3=None), dict(baseline, density_kg_m3="")):
+            with self.subTest(actual=actual.get("density_kg_m3")):
+                errors = C.compare_material_snapshots(baseline, actual)
+                self.assertTrue(any("density" in error for error in errors))
+
+    def test_missing_density_blocks_writes_or_save(self) -> None:
+        cfg = self._base_direct_cfg()
+        cfg.update(temps_c=[25.0], doe_legs=[], rounds_plan_ppm={"25": [14.0]})
+        for stage in ("baseline", "restore"):
+            with self.subTest(stage=stage):
+                writes, solves, saves = [], [], []
+
+                def snapshot(mat):
+                    data = dict(cfg["baseline_snapshots"][mat])
+                    if stage == "baseline" or writes:
+                        del data["density_kg_m3"]
+                    return data
+
+                def solve(leg, *args):
+                    solves.append(leg)
+                    return {"status": "PASS", "source": "real_solve", "uz_range_um": 26.2}
+
+                summary = CD.run_direct_study(
+                    self.proj, cfg, solve, lambda *args: writes.append(args),
+                    snapshot, lambda: saves.append(True) or {"saved": True},
+                )
+                self.assertEqual(saves, [])
+                self.assertFalse(summary["clean_saved"])
+                self.assertEqual(CD.summary_to_exit_code(summary), 6)
+                if stage == "baseline":
+                    self.assertEqual(summary["overall"], "BASELINE_MISMATCH")
+                    self.assertEqual(writes, [])
+                    self.assertEqual(solves, [])
+                else:
+                    self.assertEqual(summary["overall"], "RESTORE_MISMATCH")
+                    self.assertTrue(solves)
+
+    def test_baseline_rejection_report_has_no_solve_qualification(self) -> None:
+        cfg = self._base_direct_cfg()
+        cfg.update(temps_c=[25.0], doe_legs=[], rounds_plan_ppm={"25": [14.0]})
+        baseline = cfg["baseline_snapshots"]["EMC_A01"]
+        for expected_cte, expected_status, expected_level in (
+            (16.0, "BASELINE_MISMATCH", "Q0"),
+            (15.5, "PASS", "Q3"),
+            (16.0, "BASELINE_MISMATCH", "Q0"),
+        ):
+            cfg["baseline_cte_ppm"]["25"] = expected_cte
+            summary = CD.run_direct_study(
+                self.proj, cfg,
+                lambda *args: {"status": "PASS", "source": "real_solve", "uz_range_um": 26.2},
+                lambda *args: {"updated": True},
+                lambda mat: baseline,
+                lambda: {"saved": True},
+            )
+            self.assertEqual(summary["overall"], expected_status)
+            path = R.build_report_from_project(self.proj)
+            with open(path, encoding="utf-8") as f:
+                report = f.read()
+            self.assertIn(f"**总状态**：`{expected_status}`", report)
+            self.assertIn(f"**复现资格**：`{expected_level}`", report)
+            self.assertIn("**data_status**：`REAL`", report)
+
     def test_too_many_interrupts_and_license_blocked_without_budget_charge(self) -> None:
         direct_dir = os.path.join(self.proj, "03_runs", "direct")
         cfg = self._base_direct_cfg()

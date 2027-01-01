@@ -92,8 +92,10 @@ def build_report_md(summary: Dict[str, Any], source: str = "real_solve") -> str:
         and verify_rows_ok
     )
     converged_all = bool(temps) and all((v or {}).get("verdict") == "CONVERGED" for v in temps.values())
+    # REAL identifies the run mode. A rejected baseline never reaches the solver.
+    baseline_rejected = summary.get("overall") == "BASELINE_MISMATCH"
     q_level = ST.determine_qualification_level(
-        source=effective_source,
+        source="unverified" if baseline_rejected else effective_source,
         converged_all=converged_all,
         verify_ok=verify_passed,
         doe_state=doe_state,
@@ -122,7 +124,10 @@ def build_report_md(summary: Dict[str, Any], source: str = "real_solve") -> str:
     # §3.5 Direct Calibration Summary Block (data_status alert + measured_source + convergence)
     lines.append("## §3.5 直写标定与数据状态")
     lines.append("")
-    if data_status != "REAL":
+    if baseline_rejected:
+        lines.append("> [!WARNING] 基线校验未通过，本次未执行求解，仅记录校验结果。")
+        lines.append("")
+    elif data_status != "REAL":
         lines.append(f"> [!WARNING] 当前报告 `data_status = {data_status}`（非真实求解数据），仅用于离线流程演练，不可作为工程签字依据。")
         lines.append("")
     converged_all = all(str(v.get("verdict")) == "CONVERGED" for v in temps.values()) if temps else False

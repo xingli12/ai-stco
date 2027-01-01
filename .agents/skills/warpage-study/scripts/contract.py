@@ -168,9 +168,18 @@ def compare_material_snapshots(expected: Dict[str, Any], actual: Dict[str, Any],
 
     exp_dens = expected.get("density_kg_m3")
     act_dens = actual.get("density_kg_m3")
-    if exp_dens is not None and act_dens is not None:
-        if not (math.isfinite(float(act_dens)) and math.isfinite(float(exp_dens))) or abs(float(act_dens) - float(exp_dens)) > max(1e-6, rel_tol * abs(float(exp_dens))):
-            mismatches.append(f"density mismatch: expected={exp_dens}, actual={act_dens}")
+    if exp_dens is not None:
+        if act_dens is None or (isinstance(act_dens, str) and not act_dens.strip()):
+            mismatches.append(f"density mismatch: expected={exp_dens}, actual=missing")
+        else:
+            expected_density = float(exp_dens)
+            actual_density = float(act_dens)
+            if (
+                not math.isfinite(expected_density)
+                or not math.isfinite(actual_density)
+                or abs(actual_density - expected_density) > max(1e-6, rel_tol * abs(expected_density))
+            ):
+                mismatches.append(f"density mismatch: expected={exp_dens}, actual={act_dens}")
 
     exp_el = {round(float(r["temp_c"]), 2): r for r in (expected.get("elasticity_table") or []) if r.get("temp_c") is not None}
     act_el = {round(float(r["temp_c"]), 2): r for r in (actual.get("elasticity_table") or []) if r.get("temp_c") is not None}
