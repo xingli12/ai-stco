@@ -1005,7 +1005,9 @@ def run_direct_study(
             aborted_reason = f"RuntimeError: {rt_err}"
             overall = "ERROR"
             _log_direct("ERROR", f"run_direct_study aborted: {aborted_reason}")
-            _restore_ok_exc = True
+            _restore_ok_exc = bool(baseline_cte_ppm) and all(f"{t:g}" in baseline_cte_ppm for t in temps_c)
+            if not _restore_ok_exc:
+                _log_direct("ERROR", "baseline_cte_ppm missing for one or more temps; skipping save on abort")
             for _t_key, _b_cte in baseline_cte_ppm.items():
                 _mat_name = tunables_by_temp.get(_t_key, str(direct_cfg.get("default_material", "EMC_A01")))
                 try:
@@ -1027,8 +1029,10 @@ def run_direct_study(
         overall = "ERROR"
         aborted_reason = f"{type(exc).__name__}: {exc}"
         _log_direct("ERROR", f"run_direct_study aborted: {aborted_reason}")
-        # Always attempt restore before re-raising; only save if restore succeeded!
-        _restore_ok_exc = True
+        # Always attempt restore before re-raising; only save if baseline complete & restore succeeded!
+        _restore_ok_exc = bool(baseline_cte_ppm) and all(f"{t:g}" in baseline_cte_ppm for t in temps_c)
+        if not _restore_ok_exc:
+            _log_direct("ERROR", "baseline_cte_ppm missing for one or more temps; skipping save on abort")
         for _t_key, _b_cte in baseline_cte_ppm.items():
             _mat_name = tunables_by_temp.get(_t_key, str(direct_cfg.get("default_material", "EMC_A01")))
             try:
@@ -1052,7 +1056,8 @@ def run_direct_study(
         wait_fn=pause_wait_fn,
         in_flight=False,
     )
-    restore_ok = True
+    all_temps_have_baseline = bool(baseline_cte_ppm) and all(f"{t:g}" in baseline_cte_ppm for t in temps_c)
+    restore_ok = all_temps_have_baseline
     for t_key, b_cte in baseline_cte_ppm.items():
         mat_name = tunables_by_temp.get(t_key, str(direct_cfg.get("default_material", "EMC_A01")))
         try:
@@ -1060,9 +1065,7 @@ def run_direct_study(
         except Exception:
             restore_ok = False
 
-    sv_res = save_project_fn()
-    save_ok = bool(sv_res.get("saved")) if isinstance(sv_res, dict) else bool(sv_res)
-
+    # Verify material readback BEFORE saving — never save unverified or unrestored state!
     restore_mismatches: Dict[str, List[str]] = {}
     for mat_name, exp_snap in baseline_snaps.items():
         act_snap = ed_snapshot_fn(mat_name)
@@ -1072,9 +1075,17 @@ def run_direct_study(
     checked_mats = sorted(baseline_snaps.keys())
     verify_ok_restore = (len(restore_mismatches) == 0)
     verify_status = (
-        "VERIFIED" if (checked_mats and verify_ok_restore)
+        "VERIFIED" if (checked_mats and verify_ok_restore and restore_ok)
         else ("UNVERIFIED_NO_SNAPSHOT" if not checked_mats else "RESTORE_MISMATCH")
     )
+
+    if restore_ok and verify_ok_restore and checked_mats:
+        sv_res = save_project_fn()
+        save_ok = bool(sv_res.get("saved")) if isinstance(sv_res, dict) else bool(sv_res)
+    else:
+        save_ok = False
+        _log_direct("ERROR", f"skipping save_project_fn: restore_ok={restore_ok} verify_ok={verify_ok_restore} checked={checked_mats}")
+
     clean_saved = bool(restore_ok and save_ok and verify_ok_restore and checked_mats)
 
     _write_json(
@@ -1331,6 +1342,8 @@ def summary_to_exit_code(summary: Dict[str, Any], strict: bool = False) -> int:
     ov = str((summary or {}).get("overall") or "")
     if ov in ("INVALID_CONFIG", "LOCK_MISMATCH"):
         return 2
+    if ov == "RESTORE_MISMATCH":
+        return 6
     if not strict:
         return 0
     if ov in ("PASS", "FORCED_COMPLETE"):
