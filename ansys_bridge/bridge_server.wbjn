@@ -2166,7 +2166,11 @@ class CopilotHudForm(WinForms.Form):
         self.Width = 440
         self.Height = 290
         self.MinimumSize = Drawing.Size(380, 220)
-        self.FormBorderStyle = WinForms.FormBorderStyle.SizableToolWindow
+        # Use Sizable (not SizableToolWindow) so Windows shows the real Minimize (_) button & taskbar entry
+        self.FormBorderStyle = WinForms.FormBorderStyle.Sizable
+        self.MinimizeBox = True
+        self.MaximizeBox = False
+        self.ShowInTaskbar = True
         self.TopMost = True
         self.StartPosition = WinForms.FormStartPosition.Manual
         screen = WinForms.Screen.PrimaryScreen.WorkingArea
@@ -2395,7 +2399,8 @@ class CopilotHudForm(WinForms.Form):
             pass
 
     def _on_closing(self, sender, args):
-        if args.CloseReason == WinForms.CloseReason.UserClosing:
+        # While Workbench/bridge is alive, X button minimizes instead of closing the HUD
+        if _SERVER_RUNNING and args.CloseReason == WinForms.CloseReason.UserClosing:
             args.Cancel = True
             self.WindowState = WinForms.FormWindowState.Minimized
 

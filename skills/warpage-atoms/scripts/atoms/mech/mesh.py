@@ -24,7 +24,43 @@ def _run_slot(cfg):
                 except Exception:
                     pass
 
-    Model.Mesh.ElementSize = Quantity("%.10g [mm]" % elem_size_mm)
+    # Always apply element size via a Body Sizing child object under Mesh (idempotent: AI_BodySizing)
+    sizing_name = str(mesh_cfg.get("sizing_name") or "AI_BodySizing")
+    sizing_behavior = str(mesh_cfg.get("sizing_behavior") or "Soft").strip().lower()
+    active_solid_ids = []
+    for part in Model.Geometry.Children:
+        for body in part.Children:
+            try:
+                if bool(body.Suppressed):
+                    continue
+                gb = body.GetGeoBody()
+                if "Solid" in str(gb.BodyType):
+                    active_solid_ids.append(gb.Id)
+            except Exception:
+                pass
+
+    sizing_obj = None
+    for ch in Model.Mesh.Children:
+        try:
+            if str(ch.Name) == sizing_name:
+                sizing_obj = ch
+                break
+        except Exception:
+            pass
+    if sizing_obj is None:
+        sizing_obj = Model.Mesh.AddSizing()
+        sizing_obj.Name = sizing_name
+
+    if active_solid_ids:
+        sel = ExtAPI.SelectionManager.CreateSelectionInfo(SelectionTypeEnum.GeometryEntities)
+        sel.Ids = active_solid_ids
+        sizing_obj.Location = sel
+    sizing_obj.Type = SizingType.ElementSize
+    sizing_obj.ElementSize = Quantity("%.10g [mm]" % elem_size_mm)
+    try:
+        sizing_obj.Behavior = SizingBehavior.Hard if sizing_behavior == "hard" else SizingBehavior.Soft
+    except Exception:
+        pass
     try:
         if order_str == "linear":
             Model.Mesh.ElementOrder = ElementOrder.Linear
@@ -65,6 +101,9 @@ def _run_slot(cfg):
         "slot_ok": True,
         "slot": "mesh",
         "element_size_mm": elem_size_mm,
+        "sizing_object": sizing_name,
+        "sizing_body_count": len(active_solid_ids),
+        "sizing_mode": "mesh_sizing_child",
         "suppressed_non_solid": suppressed_names,
         "mesh_nodes": nodes,
         "mesh_elements": elems,
