@@ -661,7 +661,15 @@ def run_direct_study(
         },
     )
     if baseline_mismatches:
-        return {"overall": "BASELINE_MISMATCH", "baseline_mismatches": baseline_mismatches}
+        res_bm = {
+            "overall": "BASELINE_MISMATCH",
+            "baseline_mismatches": baseline_mismatches,
+            "clean_saved": False,
+            "restore_status": "NOT_RUN",
+            "data_status": "MOCK" if str(direct_cfg.get("data_status") or "").upper() == "MOCK" else "REAL",
+        }
+        _write_json(os.path.join(direct_dir, "summary.json"), res_bm)
+        return res_bm
 
     def _log_direct(tag: str, msg: str) -> None:
         line = f"{_utc_now()} [{tag}] {msg}"

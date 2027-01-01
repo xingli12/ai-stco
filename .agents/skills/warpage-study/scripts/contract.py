@@ -156,18 +156,20 @@ def compare_material_snapshots(expected: Dict[str, Any], actual: Dict[str, Any],
     Checks Tref, Density, E(T), nu(T), AND Secant CTE(T).
     Returns list of mismatch strings (empty list == exact match).
     """
+    import math
+
     mismatches: List[str] = []
 
     exp_tref = expected.get("tref_c")
     act_tref = actual.get("tref_c")
     if exp_tref is not None:
-        if act_tref is None or abs(float(act_tref) - float(exp_tref)) > 1e-3:
+        if act_tref is None or not (math.isfinite(float(act_tref)) and math.isfinite(float(exp_tref))) or abs(float(act_tref) - float(exp_tref)) > 1e-3:
             mismatches.append(f"tref_c mismatch: expected={exp_tref}, actual={act_tref}")
 
     exp_dens = expected.get("density_kg_m3")
     act_dens = actual.get("density_kg_m3")
     if exp_dens is not None and act_dens is not None:
-        if abs(float(act_dens) - float(exp_dens)) > max(1e-6, rel_tol * abs(float(exp_dens))):
+        if not (math.isfinite(float(act_dens)) and math.isfinite(float(exp_dens))) or abs(float(act_dens) - float(exp_dens)) > max(1e-6, rel_tol * abs(float(exp_dens))):
             mismatches.append(f"density mismatch: expected={exp_dens}, actual={act_dens}")
 
     exp_el = {round(float(r["temp_c"]), 2): r for r in (expected.get("elasticity_table") or []) if r.get("temp_c") is not None}
@@ -178,10 +180,10 @@ def compare_material_snapshots(expected: Dict[str, Any], actual: Dict[str, Any],
             continue
         ar = act_el[t_key]
         ee, ae = float(er["youngs_pa"]), float(ar["youngs_pa"])
-        if abs(ae - ee) > max(1.0, rel_tol * abs(ee)):
+        if not (math.isfinite(ee) and math.isfinite(ae)) or abs(ae - ee) > max(1.0, rel_tol * abs(ee)):
             mismatches.append(f"E@{t_key}C mismatch: expected={ee}, actual={ae}")
         en, an = float(er["poissons_ratio"]), float(ar["poissons_ratio"])
-        if abs(an - en) > max(1e-4, rel_tol * abs(en)):
+        if not (math.isfinite(en) and math.isfinite(an)) or abs(an - en) > max(1e-4, rel_tol * abs(en)):
             mismatches.append(f"nu@{t_key}C mismatch: expected={en}, actual={an}")
 
     exp_cte = {round(float(r["temp_c"]), 2): float(r["cte_per_c"]) for r in (expected.get("secant_cte_table") or []) if r.get("temp_c") is not None}
@@ -191,7 +193,7 @@ def compare_material_snapshots(expected: Dict[str, Any], actual: Dict[str, Any],
             mismatches.append(f"secant_cte missing temperature {t_key} C")
             continue
         ac = act_cte[t_key]
-        if abs(ac - ec) > max(1e-9, rel_tol * abs(ec)):
+        if not (math.isfinite(ec) and math.isfinite(ac)) or abs(ac - ec) > max(1e-9, rel_tol * abs(ec)):
             mismatches.append(f"CTE@{t_key}C mismatch: expected={ec}, actual={ac}")
 
     return mismatches
