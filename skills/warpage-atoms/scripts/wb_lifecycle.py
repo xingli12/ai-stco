@@ -275,9 +275,9 @@ def graceful_close_wb(
     if client is not None and hasattr(client, "shutdown"):
         try:
             sd_res = client.shutdown(save_before_close=save_before_close, wbpj_path=wbpj_path)
-            if save_before_close and isinstance(sd_res, dict) and sd_res.get("saved_before_close") is False:
+            if save_before_close and not (isinstance(sd_res, dict) and sd_res.get("saved_before_close") is True):
                 shutdown_sent = False
-                shutdown_error = "BRIDGE_SAVE_BEFORE_CLOSE_FAILED"
+                shutdown_error = "BRIDGE_SAVE_BEFORE_CLOSE_FAILED_OR_UNCONFIRMED"
             else:
                 shutdown_sent = True
         except Exception as exc:
@@ -367,8 +367,8 @@ def _self_test() -> int:
     # Verify graceful_close_wb branches:
     # (a) shutdown_sent=True and PID exits -> NO force kill
     class _OkClient:
-        def shutdown(self, **kw: Any) -> None:
-            pass
+        def shutdown(self, **kw: Any) -> Dict[str, Any]:
+            return {"shutdown_initiated": True, "saved_before_close": True}
 
     kills_a: List[int] = []
     r_a = graceful_close_wb(

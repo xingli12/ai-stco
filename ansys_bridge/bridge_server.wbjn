@@ -1646,8 +1646,9 @@ def tool_close_project(params):
             else:
                 Save(Overwrite=True)
             saved = True
-        except Exception:
-            saved = False
+        except Exception as save_err:
+            # Never close/exit models when required save failed!
+            return {"closed": False, "saved_before_close": False, "save_error": str(save_err)}
     for s in list(GetAllSystems()):
         try:
             m = s.GetContainer(ComponentName="Model")
@@ -1666,6 +1667,13 @@ def tool_shutdown(params):
     if save_first:
         close_res = tool_close_project({"save_before_close": True, "wbpj_path": wbpj_path})
         saved_ok = bool(close_res.get("saved_before_close", False))
+        if not saved_ok:
+            # Keep bridge & Workbench alive when save failed so user can recover!
+            return {
+                "shutdown_initiated": False,
+                "saved_before_close": False,
+                "save_error": close_res.get("save_error", "save_failed"),
+            }
     # Defer stopping listener/HUD until after TCP response is flushed back to client
     _SHUTDOWN_PENDING = True
     return {"shutdown_initiated": True, "saved_before_close": saved_ok}

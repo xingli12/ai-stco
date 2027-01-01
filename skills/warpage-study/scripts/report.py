@@ -82,7 +82,9 @@ def build_report_md(summary: Dict[str, Any], source: str = "real_solve") -> str:
         effective_source = "mock" if source == "mock" else "unverified"
     data_status = raw_status or ("REAL" if effective_source == "real_solve" else ("MOCK" if effective_source == "mock" else "UNVERIFIED"))
     verify_rows_check = list(summary.get("verify") or [])
-    verify_rows_ok = bool(verify_rows_check) and all(bool(r.get("passed")) for r in verify_rows_check if isinstance(r, dict))
+    verify_rows_ok = bool(verify_rows_check) and all(
+        isinstance(r, dict) and r.get("passed") is True for r in verify_rows_check
+    )
     verify_passed = (
         summary.get("overall") == "PASS"
         and bool(summary.get("clean_saved", False))

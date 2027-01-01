@@ -478,7 +478,11 @@ def validate_direct_cfg(direct_cfg: Dict[str, Any]) -> List[str]:
                 errs.append(f"INVALID_CONFIG: temps_c[{idx}] must be numeric, got {t!r}.")
                 continue
             try:
-                valid_temps.append(float(t))
+                tf = float(t)
+                if not math.isfinite(tf):
+                    errs.append(f"INVALID_CONFIG: temps_c[{idx}] must be finite, got {t!r}.")
+                    continue
+                valid_temps.append(tf)
             except (TypeError, ValueError):
                 errs.append(f"INVALID_CONFIG: temps_c[{idx}] must be numeric, got {t!r}.")
     tol_val = direct_cfg.get("tol_um", 1.0)
@@ -534,9 +538,11 @@ def run_direct_study(
         _write_json(os.path.join(direct_dir, "summary.json"), res_cfg)
         return res_cfg
 
-    # 0b. Project lock check (#07): uses canonical 01_specs/run_plan.lock.json matching orchestrator.py!
+    # 0b. Project lock check (#07): trigger whenever lock file exists OR state.json marks project as locked!
     lock_file = os.path.join(project_dir, "01_specs", "run_plan.lock.json")
-    if os.path.isfile(lock_file) and not bool(direct_cfg.get("allow_unlocked", False)):
+    state_file_lk = os.path.join(project_dir, "02_state", "state.json")
+    state_is_locked = bool(_read_json(state_file_lk).get("locked")) if os.path.isfile(state_file_lk) else False
+    if (os.path.isfile(lock_file) or state_is_locked) and not bool(direct_cfg.get("allow_unlocked", False)):
         lock_ok, lock_errs = O.verify_lock(project_dir)
         if not lock_ok:
             res_lk = {"overall": "LOCK_MISMATCH", "lock_errors": lock_errs}
@@ -999,16 +1005,19 @@ def run_direct_study(
             aborted_reason = f"RuntimeError: {rt_err}"
             overall = "ERROR"
             _log_direct("ERROR", f"run_direct_study aborted: {aborted_reason}")
+            _restore_ok_exc = True
             for _t_key, _b_cte in baseline_cte_ppm.items():
                 _mat_name = tunables_by_temp.get(_t_key, str(direct_cfg.get("default_material", "EMC_A01")))
                 try:
                     _set_cte_and_refresh(_mat_name, float(_t_key), _b_cte)
-                except Exception:
-                    pass
-            try:
-                save_project_fn()
-            except Exception:
-                pass
+                except Exception as _re_exc:
+                    _restore_ok_exc = False
+                    _log_direct("ERROR", f"baseline restore failed for {_mat_name}@{_t_key}C: {_re_exc}")
+            if _restore_ok_exc:
+                try:
+                    save_project_fn()
+                except Exception as _sv_exc:
+                    _log_direct("ERROR", f"save after abort restore failed: {_sv_exc}")
             raise
         # 6. RESTORE baseline CTE AFTER DOE, save, and verify readback (clean_saved MUST include verify_ok and checked_mats!)
     except StopIteration as stop:
@@ -1018,17 +1027,20 @@ def run_direct_study(
         overall = "ERROR"
         aborted_reason = f"{type(exc).__name__}: {exc}"
         _log_direct("ERROR", f"run_direct_study aborted: {aborted_reason}")
-        # Always attempt restore + save + readback before re-raising
+        # Always attempt restore before re-raising; only save if restore succeeded!
+        _restore_ok_exc = True
         for _t_key, _b_cte in baseline_cte_ppm.items():
             _mat_name = tunables_by_temp.get(_t_key, str(direct_cfg.get("default_material", "EMC_A01")))
             try:
                 _set_cte_and_refresh(_mat_name, float(_t_key), _b_cte)
-            except Exception:
-                pass
-        try:
-            save_project_fn()
-        except Exception:
-            pass
+            except Exception as _re_exc:
+                _restore_ok_exc = False
+                _log_direct("ERROR", f"baseline restore failed for {_mat_name}@{_t_key}C: {_re_exc}")
+        if _restore_ok_exc:
+            try:
+                save_project_fn()
+            except Exception as _sv_exc:
+                _log_direct("ERROR", f"save after abort restore failed: {_sv_exc}")
         raise
     pause_checkpoint_gate(
         direct_dir=direct_dir,
@@ -1317,7 +1329,7 @@ def build_live_solve_fn(
 def summary_to_exit_code(summary: Dict[str, Any], strict: bool = False) -> int:
     """Map summary.overall to deterministic CLI exit codes (#25 / #27)."""
     ov = str((summary or {}).get("overall") or "")
-    if ov == "INVALID_CONFIG":
+    if ov in ("INVALID_CONFIG", "LOCK_MISMATCH"):
         return 2
     if not strict:
         return 0
