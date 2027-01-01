@@ -13,7 +13,7 @@ Zero-license deterministic offline tests covering real-world day-1/day-2 behavio
   C8: trace_material / trace_discretization / trace_scope_all_bodies penetration
   D9: Deep report.py Markdown assertions (ppm/C & 1/C, 3 groups, Q0-Q4, §3.5, CSV cols, HTML link, REAL)
   D10: Diverse Shadow Moire synthetic measured values + anti-circular evidence_check
-  E11: Large-scale synthetic surface_nodes / mesh_3d stress (50k nodes, 30k faces -> downsampled <5MB)
+  E11: Large-scale synthetic surface_nodes / mesh_3d stress (50k nodes, 30k faces -> default full embed, explicit max_faces fallback)
   F12: Round-1 immediate convergence stops early (budget consumed=1)
   F13: Dual-leg opposite-sign residuals -> INFEASIBLE_OPPOSITE_SIGN stops iteration
   F14: Realistic CTE->UZ sensitivity (2-5 um/ppm/C) requiring >=2 rounds to converge
@@ -454,16 +454,30 @@ class TestProjectWBehaviorRound2(unittest.TestCase):
         self.assertFalse(math.isnan(fit["r2"]))
         self.assertGreater(fit["r2"], 0.99)
 
-        # Build 30,000-face mesh -> HTML downsamples to 25,000 faces (< 5MB)
+        # Build 30,000-face mesh:
+        # 1) Default max_faces (>= 2,000,000) embeds all 30,000 faces intact (no 25k truncation)
         nodes3d = [[nd[0], nd[1], 0.0, 0.0, 0.0, nd[3]] for nd in nodes[:30005]]
         faces3d = [{"body_idx": 0, "nodes": [i, i + 1, i + 2], "on_measure": 1 if (i % 2 == 0) else 0} for i in range(30000)]
         mesh3d = {"quarter_symmetry": True, "measure_surface": "bottom", "bodies": ["Sub"], "nodes": nodes3d, "faces": faces3d}
-        out_html = os.path.join(self.tmpdir, "large_stress.html")
-        V3D.export_warpage_html(mesh3d, {"case_id": "stress", "uz_min_um": 0.0, "uz_max_um": 20.0, "uz_range_um": 20.0}, out_html, max_faces=25000)
+        out_full_html = os.path.join(self.tmpdir, "large_stress_full.html")
+        V3D.export_warpage_html(mesh3d, {"case_id": "stress_full", "uz_min_um": 0.0, "uz_max_um": 20.0, "uz_range_um": 20.0}, out_full_html)
+        full_size_mb = os.path.getsize(out_full_html) / (1024.0 * 1024.0)
+        self.assertLess(full_size_mb, 5.0)
+        with open(out_full_html, encoding="utf-8") as hf:
+            full_html_txt = hf.read()
+        self.assertIn('"downsampled":false', full_html_txt)
+        self.assertIn('"original_face_count":30000', full_html_txt)
+        self.assertIn('"embedded_face_count":30000', full_html_txt)
+        self.assertIn('"faces_compact":', full_html_txt)
+
+        # 2) Explicit max_faces=25000 triggers extreme-mesh fallback downsampling cleanly
+        out_html = os.path.join(self.tmpdir, "large_stress_fallback.html")
+        V3D.export_warpage_html(mesh3d, {"case_id": "stress_fb", "uz_min_um": 0.0, "uz_max_um": 20.0, "uz_range_um": 20.0}, out_html, max_faces=25000)
         size_mb = os.path.getsize(out_html) / (1024.0 * 1024.0)
         self.assertLess(size_mb, 5.0)
         with open(out_html, encoding="utf-8") as hf:
             html_txt = hf.read()
+        self.assertIn('"downsampled":true', html_txt)
         self.assertIn("25000/30000", html_txt)
 
     # ------------------------------------------------------------------
